@@ -233,7 +233,7 @@ What neomaster does:
 
 | Intent | Audio master | Link source |
 |---|---|---|
-| Volume wheel | PC2 `eb` absolute volume | Beo4 VOL UP `0x60` / DOWN `0x64` to the room's master, one per UI volume step (the UI volume is re-centred after each turn) |
+| Volume wheel | PC2 `eb` absolute volume | Beo4 VOL UP `0x60` / DOWN `0x64` to the room's master, one per UI volume change, even a two-step one, as the stock sends (the UI volume is re-centred after each turn) |
 | Pick a source | play it, `e3` tone + speakers on in B&O's order, `set_local_source` | its Beo4 key to the room's master (`0x94` N.MUSIC, `0x93` N.RADIO; A.AUX rides on N.MUSIC); play when the master connects us |
 | Short standby (S) | speakers off, then routing; `local_standby`; the player keeps going for link rooms still listening | Beo4 STANDBY `0x0c` to the room's master |
 | Long standby (Shift+S, held STANDBY on the remote) | `all_standby`: bus lock (`24` / IN 44 / `e4 01`), STANDBY_1 to ALL | the same from PC_1: `SourceCenter::all_standby` |

@@ -422,8 +422,8 @@ fn link_source_volume_is_beo4_keys() {
         Outputs::default()
     });
     h.clear();
-    h.act(|l, now| l.set_volume(47, now)); // two UI steps: two keys
-    assert_eq!(h.sent(true), vec![remote_key(beo4::VOL_UP), remote_key(beo4::VOL_UP)]);
+    h.act(|l, now| l.set_volume(47, now)); // a two-step change: still one key, as the stock
+    assert_eq!(h.sent(true), vec![remote_key(beo4::VOL_UP)]);
     h.clear();
     h.act(|l, now| l.set_volume(46, now)); // one step down
     assert_eq!(h.sent(true), vec![remote_key(beo4::VOL_DOWN)]);

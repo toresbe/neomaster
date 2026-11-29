@@ -153,11 +153,6 @@ enum Machine {
     SourceCenter(SourceCenter),
 }
 
-/// UI volume steps per Beo4 volume key in the link source role. The UI already makes one step
-/// per 3.47 wheel counts as the stock does (`ui::volume`), which is the "one key per about 4
-/// counts" seen in the capture, so each step is one key.
-pub const COUNTS_PER_VOLUME_KEY: i32 = 1;
-
 pub struct Link {
     cfg: Config,
     map: SourceMap,
@@ -171,8 +166,6 @@ pub struct Link {
     speakers: bool,
     volume: u8,
     muted_volume: Option<u8>,
-    /// Link source: volume steps not yet sent as Beo4 keys.
-    volume_pending: i32,
     last_ui_volume: Option<u8>,
     track: TrackInfo,
     /// A link room just started this source: announce its track after the replies.
@@ -201,7 +194,6 @@ impl Link {
             selected: None,
             speakers: false,
             muted_volume: None,
-            volume_pending: 0,
             last_ui_volume: None,
             track: TrackInfo::unknown(),
             announce: None,
@@ -485,11 +477,12 @@ impl Link {
             }
             LinkRole::SourceCenter => {
                 let last = self.last_ui_volume.replace(volume).unwrap_or(volume);
-                self.volume_pending += volume as i32 - last as i32;
-                while self.volume_pending.abs() >= COUNTS_PER_VOLUME_KEY {
-                    let up = self.volume_pending > 0;
-                    self.volume_pending -= COUNTS_PER_VOLUME_KEY * self.volume_pending.signum();
-                    self.remote_key(if up { beo4::VOL_UP } else { beo4::VOL_DOWN }, now, &mut out);
+                // One Beo4 key per volume change, whatever its size: the stock BM5 sends one
+                // VOL key per wheel update (at most every 100 ms) even when the update is two
+                // steps (27 Nov capture: 175 counts down in 1.1 s gave 9 keys, ~110 ms apart).
+                let change = volume as i32 - last as i32;
+                if change != 0 {
+                    self.remote_key(if change > 0 { beo4::VOL_UP } else { beo4::VOL_DOWN }, now, &mut out);
                 }
             }
         }
