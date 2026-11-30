@@ -25,3 +25,7 @@ a bigger bdl_pos_adj.`), and playback crackles for a moment every time it starts
 N.MUSIC and AirPlay on 30 Nov 2026, gone with `options snd-hda-intel bdl_pos_adj=64,64` in
 `/etc/modprobe.d/neomaster-hda.conf`. `setup.sh` writes the file; the driver takes it at the next
 boot or module reload (`setup.sh` prints the reload steps when the running value is old).
+
+The same file turns off the codec's power saving (`power_save=0 power_save_controller=N`;
+Debian's default powers the codec down 1 s after a stream stops), which made the DAC pop every
+time a source started, paused or changed track. `setup.sh` also sets it live.

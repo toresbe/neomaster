@@ -8,6 +8,8 @@
 #   - the onboard HDA sound card's position fix (bdl_pos_adj=64): without it the driver logs
 #     "IRQ timing workaround is activated ... Suggest a bigger bdl_pos_adj" and playback crackles
 #     as it starts (heard on N.MUSIC and AirPlay, 2026-11-30)
+#   - no HDA codec power saving (power_save=0): the codec powered down 1 s after each stream and
+#     its DAC popped on every start, pause and track change
 #   - the panel's udev rule (USB 0cd4:1112, group plugdev)
 #   - the user in the audio and plugdev groups
 set -e
@@ -46,11 +48,15 @@ systemctl enable --now avahi-daemon >/dev/null 2>&1 || true
 
 # ------------------------------------------------------------------ sound card
 CONF=/etc/modprobe.d/neomaster-hda.conf
-WANT='options snd-hda-intel bdl_pos_adj=64,64'
+WANT='options snd-hda-intel bdl_pos_adj=64,64 power_save=0 power_save_controller=N'
 if ! grep -qx "$WANT" "$CONF" 2>/dev/null; then
   say "writing $CONF"
-  printf '%s\n%s\n' "# neomaster (tools/deploy): the VT1708 HDA controller needs a bigger bdl_pos_adj, or playback crackles as it starts" "$WANT" > "$CONF"
+  printf '%s\n%s\n%s\n' "# neomaster (tools/deploy): the VT1708 HDA controller needs a bigger bdl_pos_adj, or playback crackles as it starts;" \
+    "# no codec power saving, or the DAC pops every time a stream starts and stops" "$WANT" > "$CONF"
 fi
+# power saving can change live
+echo 0 > /sys/module/snd_hda_intel/parameters/power_save 2>/dev/null || true
+echo N > /sys/module/snd_hda_intel/parameters/power_save_controller 2>/dev/null || true
 if [ "$(cut -d, -f1 /sys/module/snd_hda_intel/parameters/bdl_pos_adj 2>/dev/null)" != 64 ]; then
   say "snd_hda_intel still has the old bdl_pos_adj: it applies after a reboot, or after"
   say "  stop.sh, stopping the user's pipewire/wireplumber, rmmod snd_hda_intel snd_hda_codec_via snd_hda_codec_generic; modprobe snd_hda_intel"
