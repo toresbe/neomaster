@@ -77,6 +77,18 @@ most rooms already use for the BM5, but in the audio master role it would then c
 Music Assistant for N.MUSIC. Changing it is one constant (`AIRPLAY_SLOT` in
 `crates/masterlink/src/sources.rs`).
 
+### Remote control (DACP)
+
+On the now-playing view LEFT asks the sender for the previous track, RIGHT for the next and GO
+for play/pause; a link room's Beo4 PLAY, STOP and arrows up and down do play, pause, next and
+previous (as N.MUSIC takes them). AirPlay 1 carries this back to the sender over DACP: the
+sender gives its Active-Remote token (`ssnc acre`), address (`ssnc clip`) and, a moment after
+the stream starts, its DACP port (`ssnc dapo`), and neomaster sends
+`GET /ctrl-int/1/nextitem` (`previtem`, `playpause`, `pause`, `playresume`) with the
+`Active-Remote` header (`airplay::remote`). iPhones offer it; Music Assistant does not, and the
+keys then only log that. Tore's iPhone gives an IPv6 link-local address without an interface,
+so each interface is tried.
+
 ## Configuration
 
 AirPlay is on by default. neomaster writes `shairport-sync.conf` and the metadata FIFO into
