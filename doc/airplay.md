@@ -41,9 +41,9 @@ neomaster runs itself. This is AirPlay 1 ("classic"); AirPlay 2 is assessed
   (Music Assistant sends its queue neighbours' first), and each costs seven telegrams.
 - **Pause.** `pfls` / `prsm`. The panel says PAUSED; the idle timers treat it as stopped.
 - **End.** `pend`, then 3 s of grace (a sender that reconnects at once keeps the source), then
-  `Link::release_source`: if the room still listens to AirPlay it goes to standby as if the
-  user pressed it (audio master: speakers off; link source: STANDBY to the room's master). If
-  the room has moved on to something else, nothing is sent.
+  `Link::release_source`: the player stops and nothing goes on the link. The room stays where
+  it is (no STANDBY to the room's master; Tore: disconnecting a phone must not turn the room
+  off); its own timers or the user turn it off. The slot is the B&O source's again.
 - **Another source picked, or standby.** The core restarts shairport-sync, which drops the
   sender's connection. AirPlay 1 has no "stop" a receiver can send short of the DACP remote
   control back channel, which not every sender offers.

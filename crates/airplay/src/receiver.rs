@@ -129,6 +129,9 @@ general = {{
   // The volume is the PC2's (audio master) or the room master's (link source): play at full
   // scale and leave the sender's volume slider out of it.
   ignore_volume_control = "yes";
+  // The C7 is slow and neomaster decodes cover art while a stream starts: keep half a second
+  // in the DAC instead of the default 0.2 s, against underruns (crackle) at session start.
+  audio_backend_buffer_desired_length_in_seconds = 0.5;
 }};
 alsa = {{
   output_device = "{device}";
@@ -272,6 +275,11 @@ fn make_fifo(path: &Path) -> io::Result<()> {
 }
 
 fn read_pipe(mut pipe: fs::File, report: &dyn Fn(Report)) {
+    // `report` may decode cover art (tens of ms on the C7): below shairport-sync's audio.
+    // SAFETY: setpriority on this thread's own id.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 10);
+    }
     let mut parser = Parser::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {

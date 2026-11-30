@@ -600,7 +600,7 @@ fn track_info_follows_the_connect_and_track_changes() {
 // ---------------------------------------------------------------- AirPlay
 
 #[test]
-fn airplay_as_link_source_rides_on_n_music_and_releases_with_standby() {
+fn airplay_as_link_source_rides_on_n_music_and_releases_without_standby() {
     let mut h = Harness::link_source();
     h.clear();
     // a phone starts streaming: the N.MUSIC key to the room's master, play once connected
@@ -618,11 +618,12 @@ fn airplay_as_link_source_rides_on_n_music_and_releases_with_standby() {
     let info = h.sim.telegrams();
     assert_eq!(info.len(), 7);
     assert!(info.iter().any(|t| t.windows(9).any(|w| w == b"All of Me")));
-    // the phone stops: the room goes to standby
+    // the phone stops: the player stops, nothing goes to the room's master
     h.clear();
     h.act(|l, now| l.release_source(LocalSource::AirPlay, now));
-    assert_eq!(h.sent(true), vec![remote_key(beo4::STANDBY)]);
-    assert!(h.app.contains(&AppEffect::Standby));
+    assert!(h.sent(true).is_empty(), "no STANDBY to the room's master");
+    assert_eq!(h.app, vec![AppEffect::Stop]);
+    assert_eq!(h.link.snapshot().selected, None, "the slot is N.MUSIC's again");
 }
 
 #[test]
@@ -660,10 +661,10 @@ fn airplay_as_audio_master_is_a_aux_on_the_link() {
     assert!(!h.app.contains(&AppEffect::Play(LocalSource::AAux)));
     h.clear();
     h.act(|l, now| l.release_source(LocalSource::AirPlay, now));
-    assert!(!h.link.mixer().speakers_on);
-    // the room keeps our (now silent) source, as with any standby; the player stops
-    assert_eq!(h.app, vec![AppEffect::Standby, AppEffect::Stop]);
-    assert!(h.link.mixer().distributing_on_ml);
+    // only the player stops: speakers and the link stay as they are
+    assert_eq!(h.app, vec![AppEffect::Stop]);
+    assert!(h.link.mixer().speakers_on);
+    assert!(h.sent(false).is_empty());
 }
 
 // ---------------------------------------------------------------- PC2 housekeeping
