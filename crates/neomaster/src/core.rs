@@ -323,6 +323,14 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
     /// starts N.MUSIC.
     fn transport(&mut self, t: ui::Transport, now: Time) {
         use ui::Transport::*;
+        if self.airplay.is_active() {
+            // AirPlay: back to the sender over DACP (LEFT previous, RIGHT next, GO play/pause)
+            return self.airplay_remote(match t {
+                PlayPause => airplay::remote::Command::PlayPause,
+                Previous => airplay::remote::Command::Previous,
+                Next => airplay::remote::Command::Next,
+            });
+        }
         match (self.link.playing(), t) {
             (Some(LocalSource::NMusic), _) if self.music_enabled => self.music_send(match t {
                 PlayPause => MusicCmd::PlayPause,
@@ -336,6 +344,31 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
             }
             (None, PlayPause) => self.music_request(MusicCmd::Resume, now),
             (playing, t) => info!("{t:?} on now-playing does nothing while {:?} plays", playing.map(link::display_name)),
+        }
+    }
+
+    /// Ask the AirPlay sender to `cmd`, if it offers remote control.
+    fn airplay_remote(&mut self, cmd: airplay::remote::Command) {
+        match self.airplay.remote() {
+            Some(r) => {
+                self.tap.emit("airplay_remote", || json!({ "command": format!("{cmd:?}"), "port": r.port }));
+                self.airplay_out.apply(airplay::Effect::Remote(r, cmd));
+            }
+            None => info!("AirPlay: {cmd:?}: {} offers no remote control", self.airplay.sender().label()),
+        }
+    }
+
+    /// A link room's (or the local remote's) Beo4 key while AirPlay plays, as N.MUSIC takes
+    /// them: PLAY and STOP, arrows up and down step tracks.
+    fn airplay_key(&mut self, key: u8) {
+        use airplay::remote::Command;
+        use pc2::beo4;
+        match key {
+            beo4::PLAY => self.airplay_remote(Command::Play),
+            beo4::STOP => self.airplay_remote(Command::Pause),
+            beo4::ARROW_UP => self.airplay_remote(Command::Next),
+            beo4::ARROW_DOWN => self.airplay_remote(Command::Previous),
+            _ => info!("AirPlay: Beo4 key {key:#04x} does nothing"),
         }
     }
 
@@ -715,6 +748,7 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
                     self.radio_tune(t);
                 }
                 AppEffect::SourceKey { source: LocalSource::NMusic, key } => self.music_key(key),
+                AppEffect::SourceKey { source: LocalSource::AirPlay, key } => self.airplay_key(key),
                 AppEffect::SourceKey { source, key } => info!("{}: Beo4 key {key:#04x}", link::display_name(source)),
                 AppEffect::SourceChannel { source: LocalSource::NRadio, channel } => {
                     // When it came with the Play above, that preset is already playing and
@@ -1323,6 +1357,54 @@ mod tests {
             }
         }
         v
+    }
+
+    /// LEFT, RIGHT and GO on now-playing, and a link room's Beo4 arrows, go back to an iPhone
+    /// sender over DACP once it has offered remote control (items as Tore's iPhone sends them);
+    /// a sender without it (Music Assistant) gets nothing.
+    #[test]
+    fn airplay_transport_keys_go_to_the_sender() {
+        use airplay::remote::Command;
+        let (scene_tx, _scene_rx) = render::mailbox::channel();
+        let (pc2_tx, _pc2_rx) = mpsc::unbounded_channel::<Pc2Cmd>();
+        let link = Link::new(link::Config::new(LinkRole::SourceCenter));
+        let log = AirPlayLog::default();
+        let mut core = Core::new(Ui::new(ui::fake::Library::generate()), NoPanel, NoAux, link, pc2_tx, scene_tx)
+            .with_tap(Tap::new())
+            .with_airplay(Box::new(log.clone()));
+        let t = Duration::from_secs(1);
+        let feed = |core: &mut Core<_, _, _>, code: &[u8; 4], data: &str| {
+            let item = airplay::Item::new(b"ssnc", code, data.as_bytes().to_vec());
+            core.event(Event::AirPlay(airplay::receiver::Report::Item(item)), t);
+        };
+        feed(&mut core, b"snua", "AirPlay/1005.13.1");
+        feed(&mut core, b"acre", "2267602874");
+        feed(&mut core, b"daid", "6C5A186F9E094998");
+        feed(&mut core, b"clip", "fe80::4ee:e87:a0a:a557");
+        feed(&mut core, b"pbeg", "");
+        // no DACP port yet: nothing to send to
+        core.transport(ui::Transport::Next, t);
+        assert!(log.0.lock().unwrap().is_empty());
+        feed(&mut core, b"dapo", "57778");
+        core.transport(ui::Transport::Next, t);
+        core.transport(ui::Transport::Previous, t);
+        core.transport(ui::Transport::PlayPause, t);
+        core.airplay_key(pc2::beo4::ARROW_UP);
+        core.airplay_key(pc2::beo4::STOP);
+        let sent: Vec<Command> = log
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| match e {
+                airplay::Effect::Remote(r, c) => {
+                    assert_eq!((r.port, r.active_remote.as_str()), (57778, "2267602874"));
+                    *c
+                }
+                e => panic!("{e:?}"),
+            })
+            .collect();
+        assert_eq!(sent, [Command::Next, Command::Previous, Command::PlayPause, Command::Next, Command::Pause]);
     }
 
     /// A captured AirPlay session (Music Assistant to shairport-sync) through the core, as a

@@ -227,6 +227,17 @@ impl Receiver {
     pub fn apply(&self, effect: crate::Effect) {
         match effect {
             crate::Effect::Drop => self.drop_session(),
+            crate::Effect::Remote(remote, cmd) => {
+                // off the core task: a sender that has gone away takes the connect timeout
+                let spawned = thread::Builder::new().name("airplay-dacp".into()).spawn(move || match remote.send(cmd) {
+                    Ok(204) | Ok(200) => info!("AirPlay: {cmd:?} sent to the sender"),
+                    Ok(status) => warn!("AirPlay: the sender answered {cmd:?} with HTTP {status}"),
+                    Err(e) => warn!("AirPlay: could not send {cmd:?} to the sender: {e}"),
+                });
+                if let Err(e) = spawned {
+                    warn!("AirPlay: {e}");
+                }
+            }
         }
     }
 }
