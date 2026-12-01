@@ -1,0 +1,18 @@
+[package]
+name = "jpeg"
+description = "JPEG decoding for neomaster's covers through the system libjpeg-turbo (SIMD on the C7)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish = false
+
+[dependencies]
+# The TurboJPEG 2.x API: Debian bookworm (the BM5) ships libjpeg-turbo 2.1.5. The `turbojpeg`
+# crate from 1.0 on wants libjpeg-turbo 3. Linked dynamically via pkg-config (libturbojpeg0-dev).
+turbojpeg-sys = { version = "0.2.3", default-features = false, features = ["pkg-config"] }
+libc = "0.2"
+
+[dev-dependencies]
+# For the A/B in examples/cover_bench.rs only.
+zune-jpeg = "0.4"

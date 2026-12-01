@@ -22,7 +22,7 @@ jobs:
           rustup target add i686-unknown-linux-gnu
           sudo dpkg --add-architecture i386
           sudo apt-get update
-          sudo apt-get install -y gcc-i686-linux-gnu libc6-dev-i386-cross libasound2-dev libasound2-dev:i386
+          sudo apt-get install -y gcc-i686-linux-gnu libc6-dev-i386-cross libasound2-dev libasound2-dev:i386 libturbojpeg0-dev libturbojpeg0-dev:i386
       - name: Test (host)
         run: cargo test --workspace
       - name: Clippy

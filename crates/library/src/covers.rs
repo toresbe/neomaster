@@ -10,8 +10,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use fast_image_resize::{images::Image, FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
-use zune_jpeg::zune_core::{colorspace::ColorSpace, options::DecoderOptions};
-use zune_jpeg::JpegDecoder;
 
 use crate::{Error, Result};
 
@@ -56,6 +54,21 @@ impl CoverCache {
         if let Some(b) = self.cached(proxy_id, size) {
             return Ok(b);
         }
+        // Validate before caching so a bad reply is not kept forever.
+        self.fetch(proxy_id, size, |b| jpeg::dimensions(b).map(|_| b.to_vec()).map_err(|e| Error::Image(e.0)))
+    }
+
+    /// A cover decoded by `decode`, from disk or (blocking) from MA. A fresh download is
+    /// cached only once `decode` accepts it, so it is decoded once, not once to validate it
+    /// and again to use it.
+    pub fn get_decoded<T>(&self, proxy_id: &str, size: u32, decode: impl Fn(&[u8]) -> Result<T>) -> Result<T> {
+        match self.cached(proxy_id, size) {
+            Some(b) => decode(&b),
+            None => self.fetch(proxy_id, size, decode),
+        }
+    }
+
+    fn fetch<T>(&self, proxy_id: &str, size: u32, decode: impl Fn(&[u8]) -> Result<T>) -> Result<T> {
         if !PROXY_SIZES.contains(&size) {
             return Err(Error::Http(format!("imageproxy does not serve size {size}")));
         }
@@ -66,11 +79,9 @@ impl CoverCache {
         let resp = self.agent.get(&url).call().map_err(|e| Error::Http(e.to_string()))?;
         let mut bytes = Vec::new();
         resp.into_body().into_reader().take(4 << 20).read_to_end(&mut bytes)?;
-        // Validate before caching so a bad reply is not kept forever.
-        decode(&bytes)?;
-        let path = self.path(proxy_id, size);
-        write_atomic(&path, &bytes)?;
-        Ok(bytes)
+        let v = decode(&bytes)?;
+        write_atomic(&self.path(proxy_id, size), &bytes)?;
+        Ok(v)
     }
 }
 
@@ -86,14 +97,22 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Decode a JPEG to RGB888.
 pub fn decode(jpeg: &[u8]) -> Result<Rgb> {
-    let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
-    let mut d = JpegDecoder::new_with_options(jpeg, opts);
-    let data = d.decode().map_err(|e| Error::Image(format!("{e:?}")))?;
-    let (w, h) = d.dimensions().ok_or_else(|| Error::Image("no dimensions".into()))?;
-    if data.len() < w * h * 3 {
-        return Err(Error::Image("short decode".into()));
-    }
-    Ok(Rgb { width: w as u32, height: h as u32, data })
+    let img = jpeg::decode(jpeg, jpeg::Format::Rgb).map_err(|e| Error::Image(e.0))?;
+    Ok(Rgb { width: img.width, height: img.height, data: img.data })
+}
+
+/// An RGBA8888 image (alpha 255), the renderer's layout.
+#[derive(Debug, Clone)]
+pub struct Rgba {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+/// Decode a JPEG straight to RGBA8888, for the renderer (no RGB-to-RGBA pass afterwards).
+pub fn decode_rgba(jpeg: &[u8]) -> Result<Rgba> {
+    let img = jpeg::decode(jpeg, jpeg::Format::Rgba).map_err(|e| Error::Image(e.0))?;
+    Ok(Rgba { width: img.width, height: img.height, data: img.data })
 }
 
 /// Mean colour as 0xRRGGBB.
@@ -106,6 +125,13 @@ pub fn average_rgb(img: &Rgb) -> u32 {
     }
     let n = (img.data.len() / 3).max(1) as u64;
     (((r / n) as u32) << 16) | (((g / n) as u32) << 8) | (b / n) as u32
+}
+
+/// Mean colour of a JPEG as 0xRRGGBB. It is decoded at 1/8 size in the IDCT (the mean of
+/// each 8x8 block is its DC term), which is several times cheaper than a full decode.
+pub fn average_rgb_of_jpeg(jpeg: &[u8]) -> Result<u32> {
+    let img = jpeg::decode_at_least(jpeg, jpeg::Format::Rgb, 1).map_err(|e| Error::Image(e.0))?;
+    Ok(average_rgb(&Rgb { width: img.width, height: img.height, data: img.data }))
 }
 
 /// Scale to a `size`×`size` square, centre-cropping non-square sources

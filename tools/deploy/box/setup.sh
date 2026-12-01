@@ -20,7 +20,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 say() { printf '  %s\n' "$*"; }
 
 # ------------------------------------------------------------------ packages
-PKGS="shairport-sync avahi-daemon alsa-utils ntfs-3g xserver-xorg-core x11-xserver-utils xauth"
+PKGS="libturbojpeg0 shairport-sync avahi-daemon alsa-utils ntfs-3g xserver-xorg-core x11-xserver-utils xauth"
 missing=""
 for p in $PKGS; do dpkg -s "$p" >/dev/null 2>&1 || missing="$missing $p"; done
 if [ -n "$missing" ]; then

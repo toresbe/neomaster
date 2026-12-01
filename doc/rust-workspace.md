@@ -44,9 +44,9 @@ The workspace needs Rust 1.85 or newer (nusb).
 The BM5's VIA C7-D is 32-bit only; `i686-unknown-linux-gnu` (Pentium 4 baseline, SSE2) fits it.
 
 ```sh
-# Debian/Ubuntu host (ALSA headers for the player crate, native and i386):
+# Debian/Ubuntu host (ALSA headers for the player crate, libjpeg-turbo for covers; native and i386):
 sudo dpkg --add-architecture i386
-sudo apt install gcc-i686-linux-gnu libc6-dev-i386-cross libasound2-dev libasound2-dev:i386
+sudo apt install gcc-i686-linux-gnu libc6-dev-i386-cross libasound2-dev libasound2-dev:i386 libturbojpeg0-dev libturbojpeg0-dev:i386
 export PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_PATH_i686_unknown_linux_gnu=/usr/lib/i386-linux-gnu/pkgconfig \
        CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_RUSTFLAGS="-L /usr/lib/i386-linux-gnu"
 rustup target add i686-unknown-linux-gnu

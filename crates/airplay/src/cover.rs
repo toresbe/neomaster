@@ -3,25 +3,23 @@
 //! PNG is recognised but not decoded.
 //!
 //! Decoding a 600x600 JPEG and scaling it takes tens of milliseconds on the BM5's C7, so the
-//! caller runs this off the core task.
+//! caller runs this off the core task. libjpeg-turbo decodes straight to the renderer's RGBA,
+//! and decodes a cover of twice the wanted size or more at 1/2 (1/4...) size in the IDCT.
 
 use fast_image_resize::images::Image;
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
-use zune_jpeg::zune_core::colorspace::ColorSpace;
-use zune_jpeg::zune_core::options::DecoderOptions;
-use zune_jpeg::JpegDecoder;
 
-/// An RGB image, 3 bytes per pixel, rows top to bottom.
+/// An RGBA image, 4 bytes per pixel (alpha 255), rows top to bottom.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Rgb {
+pub struct Rgba {
     pub width: u32,
     pub height: u32,
     pub data: Vec<u8>,
 }
 
-impl std::fmt::Debug for Rgb {
+impl std::fmt::Debug for Rgba {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Rgb({}x{})", self.width, self.height)
+        write!(f, "Rgba({}x{})", self.width, self.height)
     }
 }
 
@@ -47,26 +45,26 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// Decode `bytes`, crop the middle square out of a non-square cover, and scale it to `size`.
-pub fn decode_square(bytes: &[u8], size: u32) -> Result<Rgb, Error> {
+pub fn decode_square(bytes: &[u8], size: u32) -> Result<Rgba, Error> {
     match bytes {
         [] => return Err(Error::Empty),
         [0xff, 0xd8, ..] => {}
         [0x89, b'P', b'N', b'G', ..] => return Err(Error::Png),
         _ => return Err(Error::Unknown),
     }
-    let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
-    let mut d = JpegDecoder::new_with_options(bytes, opts);
-    let data = d.decode().map_err(|e| Error::Decode(format!("{e:?}")))?;
-    let (w, h) = d.dimensions().ok_or_else(|| Error::Decode("no dimensions".into()))?;
-    if w == 0 || h == 0 || data.len() < w * h * 3 {
-        return Err(Error::Decode("short decode".into()));
+    let img = jpeg::decode_at_least(bytes, jpeg::Format::Rgba, size).map_err(|e| Error::Decode(e.0))?;
+    if img.width == size && img.height == size {
+        return Ok(Rgba { width: size, height: size, data: img.data });
     }
-    let src = Image::from_vec_u8(w as u32, h as u32, data, PixelType::U8x3).map_err(|e| Error::Decode(e.to_string()))?;
-    let mut dst = Image::new(size, size, PixelType::U8x3);
-    let opts =
-        ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom)).fit_into_destination(Some((0.5, 0.5)));
+    let src = Image::from_vec_u8(img.width, img.height, img.data, PixelType::U8x4).map_err(|e| Error::Decode(e.to_string()))?;
+    let mut dst = Image::new(size, size, PixelType::U8x4);
+    // Opaque: no premultiplying by alpha.
+    let opts = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom))
+        .fit_into_destination(Some((0.5, 0.5)))
+        .use_alpha(false);
     Resizer::new().resize(&src, &mut dst, &opts).map_err(|e| Error::Decode(e.to_string()))?;
-    Ok(Rgb { width: size, height: size, data: dst.into_vec() })
+    Ok(Rgba { width: size, height: size, data: dst.into_vec() })
 }
 
 #[cfg(test)]
