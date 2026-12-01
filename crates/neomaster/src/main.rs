@@ -6,6 +6,7 @@
 
 mod core;
 mod debug;
+mod host_temps;
 mod link;
 mod music;
 mod panel_actor;
@@ -110,7 +111,9 @@ pub fn spawn_pc2(
     let _guard = rt.enter();
     match device {
         Pc2Device::Usb => {
-            rt.spawn(pc2_actor::supervise(mode, 0, pc2_actor::open_usb, cmd_rx, events));
+            let (temps_tx, temps) = watch::channel(pc2::HostTemperatures::default());
+            rt.spawn(host_temps::run(host_temps::SYSFS_HWMON.into(), host_temps::INTERVAL, temps_tx));
+            rt.spawn(pc2_actor::supervise(mode, 0, pc2_actor::open_usb, cmd_rx, events, temps));
         }
         Pc2Device::Simulated => {
             // One simulated PC2 that never goes away
@@ -119,7 +122,9 @@ pub fn spawn_pc2(
                 let pipes = sim.take().ok_or(pc2_actor::OpenError::NotFound);
                 async move { pipes }
             };
-            rt.spawn(pc2_actor::supervise(mode, 0, open, cmd_rx, events));
+            // (no host temperatures: the simulated PC2's fan is imaginary)
+            let temps = watch::channel(pc2::HostTemperatures::default()).1;
+            rt.spawn(pc2_actor::supervise(mode, 0, open, cmd_rx, events, temps));
         }
     }
     cmd_tx

@@ -10,6 +10,8 @@
 #     as it starts (heard on N.MUSIC and AirPlay, 2026-11-30)
 #   - no HDA codec power saving (power_save=0): the codec powered down 1 s after each stream and
 #     its DAC popped on every start, pause and track change
+#   - drivetemp loaded now and at boot, so neomaster's fan loop can read the disk's temperature
+#     (the CPU's, via_cputemp, loads by itself)
 #   - the panel's udev rule (USB 0cd4:1112, group plugdev)
 #   - the user in the audio and plugdev groups
 set -e
@@ -61,6 +63,14 @@ if [ "$(cut -d, -f1 /sys/module/snd_hda_intel/parameters/bdl_pos_adj 2>/dev/null
   say "snd_hda_intel still has the old bdl_pos_adj: it applies after a reboot, or after"
   say "  stop.sh, stopping the user's pipewire/wireplumber, rmmod snd_hda_intel snd_hda_codec_via snd_hda_codec_generic; modprobe snd_hda_intel"
 fi
+
+# ------------------------------------------------------------------ disk temperature
+LOAD=/etc/modules-load.d/neomaster-drivetemp.conf
+if [ "$(cat "$LOAD" 2>/dev/null)" != drivetemp ]; then
+  say "writing $LOAD (the fan loop reads the disk's temperature)"
+  echo drivetemp > "$LOAD"
+fi
+modprobe drivetemp 2>/dev/null || say "could not load drivetemp: the fan loop goes without the disk's temperature"
 
 # ------------------------------------------------------------------ panel, groups
 RULE=/etc/udev/rules.d/60-neomaster-panel.rules

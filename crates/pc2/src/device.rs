@@ -283,7 +283,13 @@ impl Pc2 {
                         debug!("Ignoring first (stale) temperature report");
                     } else {
                         let duty = self.fan.on_temperature(celsius);
-                        debug!("PC2 temperature {celsius} C -> fan duty {duty:#04x}");
+                        let host = self.fan.host_temperatures();
+                        debug!(
+                            "PC2 temperature {celsius} C, CPU {:?}, disk {:?}: judged as {} C -> fan duty {duty:#04x}",
+                            host.cpu,
+                            host.disk,
+                            self.fan.effective()
+                        );
                         self.send(vec![0xf9, duty], now);
                     }
                 }

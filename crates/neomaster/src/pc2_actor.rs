@@ -6,12 +6,16 @@
 //! real PC2 (vendor class 0cd4:0101, interrupt endpoints 0x81 / 0x01, 9-byte packets) with
 //! nusb; [`crate::sim_pc2::spawn`] connects them to a simulated one. [`supervise`] reopens the
 //! device after it goes away, and re-runs the PC2 start-up each time.
+//!
+//! The host's CPU and disk temperatures ([`crate::host_temps`]) arrive on a watch channel and go
+//! to the fan loop with each packet from the PC2, so its case-temperature reports are judged
+//! with the latest host readings.
 
 use std::time::{Duration, Instant};
 
 use log::{debug, error, info, warn};
 use nusb::transfer::{In, Interrupt, Out, TransferError};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::sleep_until;
 
 use crate::core::Event;
@@ -128,13 +132,14 @@ pub enum SessionEnd {
 }
 
 /// Run one session with an open device: start it up as `mode`, then pump packets both ways
-/// until it goes away or the core stops.
+/// until it goes away or the core stops. `temps` carries the host temperatures for the fan loop.
 pub async fn run_session(
     mode: &mut pc2::Mode,
     node_address: u8,
     mut usb: UsbPipes,
     cmds: &mut mpsc::UnboundedReceiver<Pc2Cmd>,
     events: &mpsc::UnboundedSender<Event>,
+    temps: &watch::Receiver<pc2::HostTemperatures>,
 ) -> SessionEnd {
     let epoch = Instant::now();
     let now = || epoch.elapsed();
@@ -156,6 +161,7 @@ pub async fn run_session(
             packet = usb.rx.recv() => {
                 let Some(packet) = packet else { break SessionEnd::Gone };
                 tap.emit("usb_in", || serde_json::json!({ "raw": debug::hex(&packet) }));
+                pc2.fan.set_host_temperatures(*temps.borrow());
                 for ev in pc2.on_usb_packet(&packet, now()) {
                     if events.send(Event::Pc2(ev)).is_err() {
                         break;
@@ -221,6 +227,7 @@ pub async fn supervise<F, Fut>(
     mut open: F,
     mut cmds: mpsc::UnboundedReceiver<Pc2Cmd>,
     events: mpsc::UnboundedSender<Event>,
+    temps: watch::Receiver<pc2::HostTemperatures>,
 ) where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<UsbPipes, OpenError>>,
@@ -231,7 +238,7 @@ pub async fn supervise<F, Fut>(
             Ok(usb) => {
                 warned = false;
                 info!("PC2 open, starting up as {mode:?}");
-                if run_session(&mut mode, node_address, usb, &mut cmds, &events).await == SessionEnd::Shutdown {
+                if run_session(&mut mode, node_address, usb, &mut cmds, &events, &temps).await == SessionEnd::Shutdown {
                     return;
                 }
             }
@@ -262,6 +269,10 @@ mod tests {
     use super::*;
     use crate::sim_pc2::{self, SimInput};
 
+    fn no_temps() -> watch::Receiver<pc2::HostTemperatures> {
+        watch::channel(pc2::HostTemperatures::default()).1
+    }
+
     async fn next_event(events: &mut mpsc::UnboundedReceiver<Event>) -> Event {
         tokio::time::timeout(Duration::from_secs(30), events.recv()).await.expect("an event in time").expect("actor alive")
     }
@@ -279,7 +290,7 @@ mod tests {
             let r = devices.pop().ok_or(OpenError::NotFound);
             async move { r }
         };
-        let actor = tokio::spawn(supervise(pc2::Mode::SourceCenter, 0, open, cmd_rx, event_tx));
+        let actor = tokio::spawn(supervise(pc2::Mode::SourceCenter, 0, open, cmd_rx, event_tx, no_temps()));
 
         assert!(matches!(next_event(&mut events).await, Event::Pc2Connected));
         assert_eq!(obs.recv().await.unwrap(), vec![0xf1]);
@@ -336,7 +347,9 @@ mod tests {
         let (event_tx, mut events) = mpsc::unbounded_channel();
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Pc2Cmd>();
         let session =
-            tokio::spawn(async move { run_session(&mut pc2::Mode::AudioMaster, 0, pipes, &mut cmd_rx, &event_tx).await });
+            tokio::spawn(
+                async move { run_session(&mut pc2::Mode::AudioMaster, 0, pipes, &mut cmd_rx, &event_tx, &no_temps()).await },
+            );
         assert!(matches!(next_event(&mut events).await, Event::Pc2Connected));
         drop(cmd_tx);
         assert_eq!(session.await.unwrap(), SessionEnd::Shutdown);
@@ -365,7 +378,7 @@ mod tests {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Pc2Cmd>();
         let session = tokio::spawn(async move {
             let mut mode = pc2::Mode::SourceCenter;
-            let end = run_session(&mut mode, 0, pipes, &mut cmd_rx, &event_tx).await;
+            let end = run_session(&mut mode, 0, pipes, &mut cmd_rx, &event_tx, &no_temps()).await;
             (end, mode)
         });
         assert!(matches!(next_event(&mut events).await, Event::Pc2Connected));
