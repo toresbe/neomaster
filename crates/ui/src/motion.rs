@@ -130,6 +130,8 @@ pub struct Motion {
     rate: f32,
     /// The spring's velocity, rows per second.
     velocity: f32,
+    /// The fastest smoothed speed of the current spin, counts per second.
+    peak: f32,
 }
 
 impl Default for Motion {
@@ -140,7 +142,16 @@ impl Default for Motion {
 
 impl Motion {
     pub fn new(model: Model) -> Motion {
-        Motion { model, stock: wheel::MenuWheel::default(), counts: 0.0, residual: 0.0, last: None, rate: 0.0, velocity: 0.0 }
+        Motion {
+            model,
+            stock: wheel::MenuWheel::default(),
+            counts: 0.0,
+            residual: 0.0,
+            last: None,
+            rate: 0.0,
+            velocity: 0.0,
+            peak: 0.0,
+        }
     }
 
     pub fn model(&self) -> Model {
@@ -157,6 +168,7 @@ impl Motion {
     /// the counts per item for the others.
     pub fn turn(&mut self, counts: i32, now: Duration, pending_units: f32, item: i32, covers: bool) -> i32 {
         if self.model == Model::Stock {
+            self.track_speed(counts, now);
             return self.stock.turn(counts, now, pending_units, item);
         }
         let gap = self.last.map(|t| now.saturating_sub(t));
@@ -166,9 +178,11 @@ impl Motion {
             Some(g) if g < Duration::from_millis(150) => {
                 let r = counts.unsigned_abs() as f32 / g.as_secs_f32().max(0.008);
                 self.rate += (r - self.rate) * 0.35;
+                self.peak = self.peak.max(self.rate);
             }
             _ => {
                 self.rate = 0.0;
+                self.peak = 0.0;
                 // a settled part-turn is gone (the snap may not have been drawn yet)
                 if gap.is_some_and(|g| g >= SNAP_DELAY) {
                     self.residual = 0.0;
@@ -192,6 +206,30 @@ impl Motion {
             self.counts -= steps;
             steps as i32
         }
+    }
+
+    /// Stock: only the speed, for the lab's read-out.
+    fn track_speed(&mut self, counts: i32, now: Duration) {
+        let gap = self.last.map(|t| now.saturating_sub(t));
+        self.last = Some(now);
+        self.peak = if gap.is_some_and(|g| g < Duration::from_millis(150)) { self.peak } else { 0.0 };
+        match gap {
+            Some(g) if g < Duration::from_millis(150) => {
+                let r = counts.unsigned_abs() as f32 / g.as_secs_f32().max(0.008);
+                self.rate += (r - self.rate) * 0.35;
+            }
+            _ => self.rate = 0.0,
+        }
+        self.peak = self.peak.max(self.rate);
+    }
+
+    /// The wheel's smoothed speed (counts/s) at `now`, the peak of the current spin, and the new
+    /// models' gain at that speed: for the lab's read-out.
+    pub fn speed(&self, now: Duration) -> (f32, f32, f32) {
+        let live = self.last.is_some_and(|t| now.saturating_sub(t) < Duration::from_millis(150));
+        let rate = if live { self.rate } else { 0.0 };
+        let g = if self.model == Model::Stock { 1.0 } else { gain(rate) };
+        (rate, self.peak, g)
     }
 
     /// The list could move only `moved` of the `steps` [`Motion::turn`] asked for; `first` and

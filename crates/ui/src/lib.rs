@@ -843,6 +843,7 @@ impl Ui {
         let drawn = self.last_frame.unwrap_or(Time::ZERO);
         let moving = self.level().is_some_and(|l| (l.scroll - l.cursor as f32).abs() > 0.002)
             || (self.lab_motion() && self.motion.busy())
+            || (self.lab && self.motion.speed(now).0 > 0.0)
             || self.context.is_some_and(|c| (self.context_scroll - c as f32).abs() > 0.002)
             || self.switch.is_some()
             || self.beam != arc::angle(self.pointer);
@@ -1128,7 +1129,7 @@ impl Ui {
         self.animate(now);
         self.paint(&mut s, now);
         if self.lab {
-            self.paint_lab(&mut s);
+            self.paint_lab(&mut s, now);
         }
         s
     }
@@ -1145,9 +1146,10 @@ impl Ui {
         self.motion.model()
     }
 
-    /// The lab's model drives this list (not the context menu, which keeps the stock wheel).
+    /// The lab's model drives this list (not the context menu, which keeps the stock wheel). The
+    /// lab's STOCK is the same [`wheel::MenuWheel`] and ease, run through [`motion::Motion`].
     fn lab_motion(&self) -> bool {
-        self.lab && self.motion.model() != motion::Model::Stock && self.context.is_none()
+        self.lab && self.context.is_none()
     }
 
     fn lab_cycle(&mut self, forward: bool) -> Vec<Effect> {
@@ -1167,7 +1169,8 @@ impl Ui {
         if len == 0 {
             return vec![];
         }
-        let steps = self.motion.turn(counts, now, 0.0, item, covers);
+        let pending = self.level().map_or(0.0, |l| l.cursor as f32 - l.scroll) * item as f32;
+        let steps = self.motion.turn(counts, now, pending, item, covers);
         let new = (cursor as i32 + steps).clamp(0, len as i32 - 1) as usize;
         self.motion.unspent(steps, new as i32 - cursor as i32, new == 0, new == len - 1);
         if new == cursor {
@@ -1180,7 +1183,7 @@ impl Ui {
         vec![Effect::Click]
     }
 
-    fn paint_lab(&mut self, s: &mut Scene) {
+    fn paint_lab(&mut self, s: &mut Scene, now: Time) {
         let m = self.motion.model();
         let all = motion::Model::ALL;
         let n = all.iter().position(|x| *x == m).unwrap_or(0) + 1;
@@ -1188,9 +1191,16 @@ impl Ui {
         let grey = Color::rgb(140, 140, 140);
         // top right, clear of the arc's labels and the list
         let right = render::Align::Right;
+        s.fill(render::Rect::new(590, 6, 430, 100), Color::BLACK.with_opacity(0.75));
         s.text(1000, 40, 26, white, right, format!("{}  {n}/{}", m.name(), all.len()));
         s.text(1000, 70, 17, grey, right, m.description());
         s.text(1000, 96, 15, grey, right, "<  >  change model");
+        // what the wheel does: to tell a slow panel from the end of the list
+        let (rate, peak, gain) = self.motion.speed(now);
+        let (row, rows) = self.level().map_or((0, 0), |l| (l.cursor + 1, l.items.len()));
+        let left = render::Align::Left;
+        s.text(24, 680, 15, grey, left, format!("{rate:.0} counts/s (peak {peak:.0})  x{gain:.1}"));
+        s.text(24, 702, 15, grey, left, format!("row {row} of {rows}"));
     }
 
     /// A cover as an image: the atlas slot, else a sleeve in the cover's average colour, else
