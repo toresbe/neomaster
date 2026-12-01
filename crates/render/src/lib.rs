@@ -12,6 +12,7 @@ pub mod damage;
 pub mod glyphs;
 pub mod image;
 pub mod mailbox;
+pub mod pacing;
 #[cfg(feature = "xrender")]
 pub mod xrender;
 
