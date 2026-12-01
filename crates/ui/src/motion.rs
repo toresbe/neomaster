@@ -1,8 +1,8 @@
 //! Wheel-to-list motion models for the wheel lab (`neomaster --sim --wheel-lab`): different ways
 //! of turning menu-wheel counts into list movement, to try side by side on the panel.
 //!
-//! [`Model::Stock`] is today's behaviour and the default ([`wheel::MenuWheel`] plus the 45 ms
-//! ease); the normal UI never leaves it. The others change three things:
+//! [`Model::Stock`] is the stock software's behaviour ([`wheel::MenuWheel`] plus the 45 ms ease).
+//! The normal UI uses [`DEFAULT`]. The others change three things:
 //!
 //! - **Quantising**: whether counts pile up until a whole row's worth (as the stock does) or the
 //!   list keeps a continuous position and the cursor follows the nearest row.
@@ -37,6 +37,9 @@ pub enum Show {
     Magnetic(f32),
 }
 
+/// The normal UI's model: Tore picked MAGNETIC DETENTS on the panel (1 Dec 2026).
+pub const DEFAULT: Model = Model::Magnetic;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Model {
     Stock,
@@ -64,7 +67,7 @@ impl Model {
 
     pub fn description(self) -> &'static str {
         match self {
-            Model::Stock => "Today's: 7 counts a row, speed gain, 45 ms ease",
+            Model::Stock => "The stock software's: 7 counts a row, speed gain, 45 ms ease",
             Model::Follow => "List moves with the wheel, settles on the nearest row",
             Model::Magnetic => "Follows, but holds at each row and hops between",
             Model::SpringSteps => "Whole rows like stock, landing with a small bounce",

@@ -266,7 +266,7 @@ pub struct Ui {
     /// The wheel lab (`--wheel-lab`): LEFT and RIGHT cycle the motion models instead of
     /// navigating, and the active one's name is drawn. Off in the normal UI.
     lab: bool,
-    /// How the wheel moves lists; always [`motion::Model::Stock`] outside the lab.
+    /// How the wheel moves lists: [`motion::DEFAULT`], or whichever the lab picked.
     motion: motion::Motion,
     queue: Vec<QueueEntry>,
     now: Option<NowPlaying>,
@@ -325,7 +325,7 @@ impl Ui {
             beam_glow: arc::BeamGlow::default(),
             menu_wheel: wheel::MenuWheel::default(),
             lab: false,
-            motion: motion::Motion::default(),
+            motion: motion::Motion::new(motion::DEFAULT),
             queue: Vec::new(),
             now: None,
             external: None,
@@ -547,7 +547,7 @@ impl Ui {
                     fx.push(Effect::Click);
                 }
             }
-            Input::MenuWheel(counts) if self.lab_motion() => fx.extend(self.lab_wheel(counts, now)),
+            Input::MenuWheel(counts) if self.list_motion() => fx.extend(self.list_wheel(counts, now)),
             Input::Pressed(b @ (Button::Left | Button::Right)) if self.lab => fx.extend(self.lab_cycle(b == Button::Right)),
             Input::Released(Button::Left | Button::Right) | Input::LongPress(Button::Left | Button::Right) if self.lab => {}
             Input::MenuWheel(counts) => {
@@ -842,7 +842,7 @@ impl Ui {
         // is still owed when the caller asks after the fade's end.
         let drawn = self.last_frame.unwrap_or(Time::ZERO);
         let moving = self.level().is_some_and(|l| (l.scroll - l.cursor as f32).abs() > 0.002)
-            || (self.lab_motion() && self.motion.busy())
+            || (self.list_motion() && self.motion.busy())
             || (self.lab && self.motion.speed(now).0 > 0.0)
             || self.context.is_some_and(|c| (self.context_scroll - c as f32).abs() > 0.002)
             || self.switch.is_some()
@@ -1097,7 +1097,7 @@ impl Ui {
                 *pos = target;
             }
         };
-        if self.lab_motion() {
+        if self.list_motion() {
             let mut motion = self.motion.clone();
             if let Some(l) = self.level_mut() {
                 motion.animate(&mut l.scroll, l.cursor as f32, dt, now);
@@ -1146,10 +1146,10 @@ impl Ui {
         self.motion.model()
     }
 
-    /// The lab's model drives this list (not the context menu, which keeps the stock wheel). The
-    /// lab's STOCK is the same [`wheel::MenuWheel`] and ease, run through [`motion::Motion`].
-    fn lab_motion(&self) -> bool {
-        self.lab && self.context.is_none()
+    /// The motion model drives this list (not the context menu, which keeps the stock wheel).
+    /// STOCK is the same [`wheel::MenuWheel`] and ease, run through [`motion::Motion`].
+    fn list_motion(&self) -> bool {
+        self.context.is_none()
     }
 
     fn lab_cycle(&mut self, forward: bool) -> Vec<Effect> {
@@ -1162,7 +1162,7 @@ impl Ui {
         vec![Effect::Click]
     }
 
-    fn lab_wheel(&mut self, counts: i32, now: Time) -> Vec<Effect> {
+    fn list_wheel(&mut self, counts: i32, now: Time) -> Vec<Effect> {
         let covers = self.zone().kind == ViewKind::Covers;
         let item = if covers { wheel::COVER_UNITS } else { wheel::ROW_UNITS };
         let Some((cursor, len)) = self.level().map(|l| (l.cursor, l.items.len())) else { return vec![] };
@@ -1343,9 +1343,13 @@ mod tests {
 
     #[test]
     fn wheel_counts_become_steps_with_one_click_each() {
+        // MAGNETIC DETENTS: 7 counts a row, and the cursor (with its click) moves at half a row
         let mut ui = ui_at(76);
-        assert_eq!(ui.input(Input::MenuWheel(4), ms(1)), vec![]);
-        assert_eq!(ui.input(Input::MenuWheel(3), ms(400)), vec![Effect::Click]); // 7 counts = 1 row, slowly
+        assert_eq!(ui.input(Input::MenuWheel(3), ms(1)), vec![]);
+        assert_eq!(ui.input(Input::MenuWheel(1), ms(50)), vec![Effect::Click]);
+        assert_eq!(ui.level().unwrap().cursor, 1);
+        // a part-turn left for longer than the snap is gone: 3 more counts later do not move it
+        assert_eq!(ui.input(Input::MenuWheel(3), ms(1000)), vec![]);
         assert_eq!(ui.level().unwrap().cursor, 1);
         ui.input(Input::MenuWheel(-3 * STEP), ms(3)); // clamps at the top
         assert_eq!(ui.level().unwrap().cursor, 0);
