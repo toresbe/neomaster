@@ -129,6 +129,7 @@ pub async fn run(
                         Ok(()) => {
                             info!("N.RADIO: playing {} ({uri}) on {queue}", pick.name);
                             played = true;
+                            count_click(&pick.uri);
                             break;
                         }
                         Err(e) => warn!("N.RADIO: playing {} ({uri}): {e}", pick.name),
@@ -169,7 +170,10 @@ pub async fn run(
                     }
                 }
                 match radio::ma::play(client, &queue, &preset).await {
-                    Ok(()) => info!("N.RADIO: playing preset {} ({}) on {queue}", preset.number, preset.uri),
+                    Ok(()) => {
+                        info!("N.RADIO: playing preset {} ({}) on {queue}", preset.number, preset.uri);
+                        count_click(&preset.uri);
+                    }
                     Err(e) => warn!("N.RADIO: playing preset {} ({}): {e}", preset.number, preset.uri),
                 }
             }
@@ -185,6 +189,18 @@ async fn queue_id(fixed: &str, built_in: &mut crate::music::QueueWatch) -> Optio
     }
     let q = tokio::time::timeout(CONNECT_WAIT, built_in.wait_for(|q| q.is_some())).await.ok()?.ok()?;
     q.clone()
+}
+
+/// A Radio Browser station started: report the click, as Radio Browser asks of its clients (it
+/// ranks stations by them; once a day per station and address counts). Off the async runtime,
+/// and never in the way of playback.
+fn count_click(uri: &str) {
+    let Some(uuid) = uri.strip_prefix("radiobrowser://radio/").map(str::to_owned) else { return };
+    std::thread::spawn(move || {
+        if let Err(e) = radio::directory::fetch::count_click(&uuid) {
+            log::debug!("N.RADIO: Radio Browser click for {uuid} not counted: {e}");
+        }
+    });
 }
 
 async fn connected(client: &ma_client::Client) -> bool {

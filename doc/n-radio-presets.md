@@ -123,6 +123,12 @@ How it stays fast on the C7:
 - **Loaded once into ready lists.** `db::load` is one sorted query; `Directory::build` makes every
   genre, country and language list in one pass (most listened first, Radio Browser's recent
   clicks). The UI shares it (`Arc`) and draws only the rows on screen.
+- **Polite to Radio Browser.** Following <https://api.radio-browser.info/>: servers come from a
+  DNS lookup of `all.api.radio-browser.info` (reverse names), shuffled, with the next one tried
+  on failure; HTTPS; a User-Agent naming neomaster and its repository; country names from
+  `countrycode` (the `country` field is deprecated); the full list at most once a week per box;
+  and a click reported (`/json/url/<uuid>`) when a Radio Browser station starts playing, since
+  the popularity the lists sort by is built from those clicks.
 - **Refreshed in the background.** neomaster loads the file at start-up and refreshes it when it
   is missing or a week old, on its own thread at nice 19.
 

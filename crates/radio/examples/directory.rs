@@ -2,12 +2,19 @@
 //!
 //!     cargo run --release -p radio --features directory --example directory -- [PATH]
 //!
-//! PATH defaults to the path neomaster uses (`radio::directory::db::default_path`).
+//! PATH defaults to the path neomaster uses (`radio::directory::db::default_path`). `--check`
+//! only finds the servers and reads the small language and country lists.
 
 use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger_lite();
+    if std::env::args().nth(1).as_deref() == Some("--check") {
+        println!("servers (shuffled): {:?}", radio::directory::fetch::servers());
+        let (server, langs, countries) = radio::directory::fetch::check()?;
+        println!("{server}: {langs} languages, {countries} countries over HTTPS");
+        return Ok(());
+    }
     let path = std::env::args_os().nth(1).map(std::path::PathBuf::from).unwrap_or_else(radio::directory::db::default_path);
     let t = Instant::now();
     let n = radio::directory::db::refresh(&path)?;
