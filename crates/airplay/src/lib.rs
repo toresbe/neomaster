@@ -29,6 +29,7 @@
 pub mod cover;
 pub mod metadata;
 pub mod receiver;
+pub mod remote;
 
 use std::time::Duration;
 
@@ -64,6 +65,10 @@ pub mod code {
     pub const SNUA: FourCc = FourCc::new(b"snua");
     /// The sender's IP address.
     pub const CLIP: FourCc = FourCc::new(b"clip");
+    /// DACP remote control: the sender's DACP-ID, Active-Remote token and DACP port.
+    pub const DAID: FourCc = FourCc::new(b"daid");
+    pub const ACRE: FourCc = FourCc::new(b"acre");
+    pub const DAPO: FourCc = FourCc::new(b"dapo");
     /// The sender's volume: "airplay,volume,lowest,highest" in dB.
     pub const PVOL: FourCc = FourCc::new(b"pvol");
 
@@ -91,12 +96,24 @@ pub struct Sender {
     pub address: Option<String>,
     /// Its user agent (`snua`).
     pub user_agent: Option<String>,
+    /// Its Active-Remote token (`acre`) and DACP port (`dapo`), for [`remote`].
+    pub active_remote: Option<String>,
+    pub dacp_port: Option<u16>,
 }
 
 impl Sender {
     /// A name for the log and the panel.
     pub fn label(&self) -> String {
         self.name.clone().or_else(|| self.address.clone()).unwrap_or_else(|| "an AirPlay device".into())
+    }
+
+    /// Where to send remote-control commands, once the sender has offered them.
+    pub fn remote(&self) -> Option<remote::Remote> {
+        Some(remote::Remote {
+            address: self.address.as_deref()?.parse().ok()?,
+            port: self.dacp_port?,
+            active_remote: self.active_remote.clone()?,
+        })
     }
 }
 
@@ -118,11 +135,13 @@ pub enum Event {
 }
 
 /// What the core asks of the receiver.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
     /// End the current session (another source was picked, or standby): restart
     /// shairport-sync, which disconnects the sender.
     Drop,
+    /// Send a DACP command to the sender (see [`remote`]).
+    Remote(remote::Remote, remote::Command),
 }
 
 /// The state of AirPlay reception, from the metadata pipe; see the crate docs.
@@ -184,6 +203,8 @@ impl Session {
             code::SNUA => self.sender.user_agent = Some(item.text()),
             code::CLIP => self.sender.address = Some(item.text()),
             code::SNAM => self.sender.name = Some(item.text()),
+            code::ACRE => self.sender.active_remote = Some(item.text()),
+            code::DAPO => self.sender.dacp_port = item.text().trim().parse().ok(),
             code::PBEG => self.begin(&mut ev),
             // Metadata or audio without pbeg: the pipe was opened mid-session.
             code::PRSM | code::MDEN if !self.active => {
@@ -232,6 +253,11 @@ impl Session {
             }
             _ => {}
         }
+    }
+
+    /// Where to send remote-control commands for the current session, if it offers them.
+    pub fn remote(&self) -> Option<remote::Remote> {
+        self.active.then(|| self.sender.remote()).flatten()
     }
 
     /// The receiver was restarted or died: whatever played is gone, at once.

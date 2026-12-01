@@ -41,9 +41,9 @@ neomaster runs itself. This is AirPlay 1 ("classic"); AirPlay 2 is assessed
   (Music Assistant sends its queue neighbours' first), and each costs seven telegrams.
 - **Pause.** `pfls` / `prsm`. The panel says PAUSED; the idle timers treat it as stopped.
 - **End.** `pend`, then 3 s of grace (a sender that reconnects at once keeps the source), then
-  `Link::release_source`: if the room still listens to AirPlay it goes to standby as if the
-  user pressed it (audio master: speakers off; link source: STANDBY to the room's master). If
-  the room has moved on to something else, nothing is sent.
+  `Link::release_source`: the player stops and nothing goes on the link. The room stays where
+  it is (no STANDBY to the room's master; Tore: disconnecting a phone must not turn the room
+  off); its own timers or the user turn it off. The slot is the B&O source's again.
 - **Another source picked, or standby.** The core restarts shairport-sync, which drops the
   sender's connection. AirPlay 1 has no "stop" a receiver can send short of the DACP remote
   control back channel, which not every sender offers.
@@ -76,6 +76,18 @@ The alternative is N.MUSIC (`0x7a`, Beo4 `0x94`) in both roles. That puts AirPla
 most rooms already use for the BM5, but in the audio master role it would then compete with
 Music Assistant for N.MUSIC. Changing it is one constant (`AIRPLAY_SLOT` in
 `crates/masterlink/src/sources.rs`).
+
+### Remote control (DACP)
+
+On the now-playing view LEFT asks the sender for the previous track, RIGHT for the next and GO
+for play/pause; a link room's Beo4 PLAY, STOP and arrows up and down do play, pause, next and
+previous (as N.MUSIC takes them). AirPlay 1 carries this back to the sender over DACP: the
+sender gives its Active-Remote token (`ssnc acre`), address (`ssnc clip`) and, a moment after
+the stream starts, its DACP port (`ssnc dapo`), and neomaster sends
+`GET /ctrl-int/1/nextitem` (`previtem`, `playpause`, `pause`, `playresume`) with the
+`Active-Remote` header (`airplay::remote`). iPhones offer it; Music Assistant does not, and the
+keys then only log that. Tore's iPhone gives an IPv6 link-local address without an interface,
+so each interface is tried.
 
 ## Configuration
 

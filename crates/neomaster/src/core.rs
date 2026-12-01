@@ -114,6 +114,11 @@ impl AirPlayOut for NoAirPlay {
 /// The panel's and the link rooms' name for AirPlay.
 const AIRPLAY: &str = "AIRPLAY";
 
+/// How long an empty cover (`PICT` with no data) waits before it clears the shown one. On each
+/// skip an iPhone sends an empty `PICT` first and the new cover ~0.4 s later (BM5 recording,
+/// 2026-11-30); clearing at once flashed the placeholder between two identical covers.
+const COVER_CLEAR_DELAY: Duration = Duration::from_millis(1500);
+
 /// An AirPlay track goes to link rooms once it has stood this long. Senders send several
 /// metadata bundles in a burst (Music Assistant sends its queue neighbours' before the playing
 /// track's), and each costs seven telegrams on the link.
@@ -146,6 +151,8 @@ pub struct Core<P: PanelOut, A: AuxOut, Q: Pc2Out> {
     airplay_out: Box<dyn AirPlayOut>,
     /// An AirPlay track waiting for [`LINK_TRACK_SETTLE`] before it goes to link rooms.
     link_track: Option<(Time, TrackInfo)>,
+    /// An empty `PICT` arrived: the cover is cleared at this time unless a real one follows.
+    cover_clear_at: Option<Time>,
     link: Link,
     pc2_out: Q,
     scenes: SceneTx,
@@ -207,6 +214,7 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
             airplay: airplay::Session::new(),
             airplay_out: Box::new(NoAirPlay),
             link_track: None,
+            cover_clear_at: None,
             link,
             pc2_out,
             scenes,
@@ -323,6 +331,14 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
     /// starts N.MUSIC.
     fn transport(&mut self, t: ui::Transport, now: Time) {
         use ui::Transport::*;
+        if self.airplay.is_active() {
+            // AirPlay: back to the sender over DACP (LEFT previous, RIGHT next, GO play/pause)
+            return self.airplay_remote(match t {
+                PlayPause => airplay::remote::Command::PlayPause,
+                Previous => airplay::remote::Command::Previous,
+                Next => airplay::remote::Command::Next,
+            });
+        }
         match (self.link.playing(), t) {
             (Some(LocalSource::NMusic), _) if self.music_enabled => self.music_send(match t {
                 PlayPause => MusicCmd::PlayPause,
@@ -336,6 +352,31 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
             }
             (None, PlayPause) => self.music_request(MusicCmd::Resume, now),
             (playing, t) => info!("{t:?} on now-playing does nothing while {:?} plays", playing.map(link::display_name)),
+        }
+    }
+
+    /// Ask the AirPlay sender to `cmd`, if it offers remote control.
+    fn airplay_remote(&mut self, cmd: airplay::remote::Command) {
+        match self.airplay.remote() {
+            Some(r) => {
+                self.tap.emit("airplay_remote", || json!({ "command": format!("{cmd:?}"), "port": r.port }));
+                self.airplay_out.apply(airplay::Effect::Remote(r, cmd));
+            }
+            None => info!("AirPlay: {cmd:?}: {} offers no remote control", self.airplay.sender().label()),
+        }
+    }
+
+    /// A link room's (or the local remote's) Beo4 key while AirPlay plays, as N.MUSIC takes
+    /// them: PLAY and STOP, arrows up and down step tracks.
+    fn airplay_key(&mut self, key: u8) {
+        use airplay::remote::Command;
+        use pc2::beo4;
+        match key {
+            beo4::PLAY => self.airplay_remote(Command::Play),
+            beo4::STOP => self.airplay_remote(Command::Pause),
+            beo4::ARROW_UP => self.airplay_remote(Command::Next),
+            beo4::ARROW_DOWN => self.airplay_remote(Command::Previous),
+            _ => info!("AirPlay: Beo4 key {key:#04x} does nothing"),
         }
     }
 
@@ -553,6 +594,7 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
                     info!("AirPlay: streaming ended; releasing the source");
                     self.ui.set_external(None);
                     self.link_track = None;
+                    self.cover_clear_at = None;
                     let out = self.link.release_source(LocalSource::AirPlay, now);
                     self.link_out(out, now);
                     let out = self.link.track_info(TrackInfo::unknown(), now);
@@ -560,6 +602,16 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
                 }
             }
         }
+    }
+
+    /// Clear the AirPlay cover if an empty one has stood for [`COVER_CLEAR_DELAY`]. Returns
+    /// whether it did.
+    fn clear_cover(&mut self, now: Time) -> bool {
+        if self.cover_clear_at.is_none_or(|t| t > now) {
+            return false;
+        }
+        self.cover_clear_at = None;
+        self.ui.external_mut().is_some_and(|x| x.cover.take().is_some())
     }
 
     /// Send the settled AirPlay track to link rooms, if it is due.
@@ -715,6 +767,7 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
                     self.radio_tune(t);
                 }
                 AppEffect::SourceKey { source: LocalSource::NMusic, key } => self.music_key(key),
+                AppEffect::SourceKey { source: LocalSource::AirPlay, key } => self.airplay_key(key),
                 AppEffect::SourceKey { source, key } => info!("{}: Beo4 key {key:#04x}", link::display_name(source)),
                 AppEffect::SourceChannel { source: LocalSource::NRadio, channel } => {
                     // When it came with the Play above, that preset is already playing and
@@ -915,9 +968,22 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
             Event::Music(m) => return self.music_event(m, now),
             Event::AirPlay(report) => self.airplay_report(report, now),
             Event::AirPlayCover(image) => {
-                if self.airplay.is_active() {
-                    if let Some(x) = self.ui.external_mut() {
-                        x.cover = image;
+                if !self.airplay.is_active() {
+                    return false;
+                }
+                match image {
+                    Some(img) => {
+                        self.cover_clear_at = None;
+                        if let Some(x) = self.ui.external_mut() {
+                            if x.cover.as_ref().is_some_and(|c| std::sync::Arc::ptr_eq(c, &img)) {
+                                return false;
+                            }
+                            x.cover = Some(img);
+                        }
+                    }
+                    None => {
+                        self.cover_clear_at.get_or_insert(now + COVER_CLEAR_DELAY);
+                        return false;
                     }
                 }
             }
@@ -1049,12 +1115,18 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
 
     /// The next moment the core has to wake up without an event.
     fn deadline(&self, now: Time) -> Time {
-        [self.ui_deadline(now), self.link.next_deadline(), self.airplay.next_deadline(), self.link_track.as_ref().map(|t| t.0)]
-            .into_iter()
-            .flatten()
-            .min()
-            .unwrap_or(now + Duration::from_secs(3600))
-            .max(now)
+        [
+            self.ui_deadline(now),
+            self.link.next_deadline(),
+            self.airplay.next_deadline(),
+            self.link_track.as_ref().map(|t| t.0),
+            self.cover_clear_at,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(now + Duration::from_secs(3600))
+        .max(now)
     }
 
     pub async fn run(mut self, mut events: mpsc::UnboundedReceiver<Event>) {
@@ -1103,7 +1175,8 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
                     let airplay_ended = !ev.is_empty();
                     self.airplay_events(ev, now);
                     self.send_link_track(now);
-                    ui_due || airplay_ended
+                    let cover_cleared = self.clear_cover(now);
+                    ui_due || airplay_ended || cover_cleared
                 }
             };
             let handled = started.elapsed();
@@ -1135,6 +1208,31 @@ fn track_info(t: &airplay::Track) -> TrackInfo {
     }
 }
 
+/// Decode a `PICT` for the panel, reusing `last` when the bytes are the same. `None`: no cover
+/// (empty, or not decodable).
+fn airplay_cover(
+    data: &[u8],
+    last: &mut Option<(Vec<u8>, std::sync::Arc<render::Image>)>,
+) -> Option<std::sync::Arc<render::Image>> {
+    if let Some((bytes, img)) = last.as_ref() {
+        if bytes.as_slice() == data {
+            return Some(img.clone());
+        }
+    }
+    match airplay::cover::decode_square(data, ui::COVER_SIZE) {
+        Ok(img) => {
+            let img = render::Image::new(img.width, img.height, rgb_to_rgba(&img.data));
+            *last = Some((data.to_vec(), img.clone()));
+            Some(img)
+        }
+        Err(airplay::cover::Error::Empty) => None,
+        Err(e) => {
+            log::warn!("AirPlay: {e}");
+            None
+        }
+    }
+}
+
 fn rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
     rgb.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect()
 }
@@ -1145,17 +1243,13 @@ fn rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
 /// cannot be set up.
 pub fn start_airplay(events: mpsc::UnboundedSender<Event>, device: &str) -> Option<airplay::receiver::Receiver> {
     let config = airplay::receiver::ReceiverConfig::from_env_with_device(device)?;
+    // The last cover: an iPhone sends the same art again for every track of an album, and the
+    // same image (same id) is neither decoded nor uploaded to X again.
+    let last: std::sync::Mutex<Option<(Vec<u8>, std::sync::Arc<render::Image>)>> = std::sync::Mutex::new(None);
     let report = move |r: airplay::receiver::Report| {
         let cover = match &r {
             airplay::receiver::Report::Item(i) if i.kind == airplay::code::SSNC && i.code == airplay::code::PICT => {
-                Some(match airplay::cover::decode_square(&i.data, ui::COVER_SIZE) {
-                    Ok(img) => Some(render::Image::new(img.width, img.height, rgb_to_rgba(&img.data))),
-                    Err(airplay::cover::Error::Empty) => None,
-                    Err(e) => {
-                        log::warn!("AirPlay: {e}");
-                        None
-                    }
-                })
+                Some(airplay_cover(&i.data, &mut last.lock().unwrap()))
             }
             _ => None,
         };
@@ -1323,6 +1417,90 @@ mod tests {
             }
         }
         v
+    }
+
+    /// An iPhone skipping sends an empty PICT, then the (often identical) cover ~0.4 s later:
+    /// the shown cover stays through the gap, is not decoded or uploaded again, and is cleared
+    /// only if no cover follows.
+    #[test]
+    fn airplay_cover_survives_the_empty_pict_between_tracks() {
+        let (scene_tx, _scene_rx) = render::mailbox::channel();
+        let (pc2_tx, _pc2_rx) = mpsc::unbounded_channel::<Pc2Cmd>();
+        let link = Link::new(link::Config::new(LinkRole::SourceCenter));
+        let mut core =
+            Core::new(Ui::new(ui::fake::Library::generate()), NoPanel, NoAux, link, pc2_tx, scene_tx).with_tap(Tap::new());
+        let t = Duration::from_secs(1);
+        let pbeg = airplay::Item::new(b"ssnc", b"pbeg", vec![]);
+        core.event(Event::AirPlay(airplay::receiver::Report::Item(pbeg)), t);
+
+        let jpeg = include_bytes!("../../airplay/tests/data/cover.jpg");
+        let mut last = None;
+        let first = airplay_cover(jpeg, &mut last).unwrap();
+        let again = airplay_cover(jpeg, &mut last).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &again), "the same bytes give the same image");
+        assert!(airplay_cover(&[], &mut last).is_none());
+
+        let shown = |core: &Core<_, _, _>| core.ui.external().and_then(|x| x.cover.clone());
+        core.event(Event::AirPlayCover(Some(first.clone())), t);
+        // next track: empty PICT, then the same cover
+        core.event(Event::AirPlayCover(None), t);
+        assert!(shown(&core).is_some_and(|c| std::sync::Arc::ptr_eq(&c, &first)));
+        core.event(Event::AirPlayCover(Some(again)), t + Duration::from_millis(400));
+        assert!(!core.clear_cover(t + COVER_CLEAR_DELAY * 2), "the cover that followed cancels the clear");
+        assert!(shown(&core).is_some());
+        // a track with no cover at all
+        core.event(Event::AirPlayCover(None), t * 10);
+        assert!(!core.clear_cover(t * 10 + COVER_CLEAR_DELAY / 2));
+        assert!(core.clear_cover(t * 10 + COVER_CLEAR_DELAY));
+        assert!(shown(&core).is_none());
+    }
+
+    /// LEFT, RIGHT and GO on now-playing, and a link room's Beo4 arrows, go back to an iPhone
+    /// sender over DACP once it has offered remote control (items as Tore's iPhone sends them);
+    /// a sender without it (Music Assistant) gets nothing.
+    #[test]
+    fn airplay_transport_keys_go_to_the_sender() {
+        use airplay::remote::Command;
+        let (scene_tx, _scene_rx) = render::mailbox::channel();
+        let (pc2_tx, _pc2_rx) = mpsc::unbounded_channel::<Pc2Cmd>();
+        let link = Link::new(link::Config::new(LinkRole::SourceCenter));
+        let log = AirPlayLog::default();
+        let mut core = Core::new(Ui::new(ui::fake::Library::generate()), NoPanel, NoAux, link, pc2_tx, scene_tx)
+            .with_tap(Tap::new())
+            .with_airplay(Box::new(log.clone()));
+        let t = Duration::from_secs(1);
+        let feed = |core: &mut Core<_, _, _>, code: &[u8; 4], data: &str| {
+            let item = airplay::Item::new(b"ssnc", code, data.as_bytes().to_vec());
+            core.event(Event::AirPlay(airplay::receiver::Report::Item(item)), t);
+        };
+        feed(&mut core, b"snua", "AirPlay/1005.13.1");
+        feed(&mut core, b"acre", "2267602874");
+        feed(&mut core, b"daid", "6C5A186F9E094998");
+        feed(&mut core, b"clip", "fe80::4ee:e87:a0a:a557");
+        feed(&mut core, b"pbeg", "");
+        // no DACP port yet: nothing to send to
+        core.transport(ui::Transport::Next, t);
+        assert!(log.0.lock().unwrap().is_empty());
+        feed(&mut core, b"dapo", "57778");
+        core.transport(ui::Transport::Next, t);
+        core.transport(ui::Transport::Previous, t);
+        core.transport(ui::Transport::PlayPause, t);
+        core.airplay_key(pc2::beo4::ARROW_UP);
+        core.airplay_key(pc2::beo4::STOP);
+        let sent: Vec<Command> = log
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| match e {
+                airplay::Effect::Remote(r, c) => {
+                    assert_eq!((r.port, r.active_remote.as_str()), (57778, "2267602874"));
+                    *c
+                }
+                e => panic!("{e:?}"),
+            })
+            .collect();
+        assert_eq!(sent, [Command::Next, Command::Previous, Command::PlayPause, Command::Next, Command::Pause]);
     }
 
     /// A captured AirPlay session (Music Assistant to shairport-sync) through the core, as a

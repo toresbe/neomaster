@@ -526,37 +526,19 @@ impl Link {
         out
     }
 
-    /// A source that started by itself (AirPlay) has ended. If the room still listens to it,
-    /// the room goes to standby as if the user had pressed it (audio master: speakers off;
-    /// link source: STANDBY to the room's master). If the room has moved on, nothing is sent:
-    /// the player only stops if it still plays the source.
-    pub fn release_source(&mut self, local: LocalSource, now: Time) -> Outputs {
+    /// A source that started by itself (AirPlay) has ended: the player stops and nothing goes
+    /// on the link. The room stays where it is (Tore: disconnecting a phone must not put the
+    /// room's master in standby); its own timers or the user turn it off. The slot is free
+    /// again, so a room that asks for it next gets the B&O source it belongs to.
+    pub fn release_source(&mut self, local: LocalSource, _now: Time) -> Outputs {
         let mut out = Outputs::default();
-        if self.selected != Some(local) {
-            if self.playing == Some(local) {
-                info!("{} ended; link rooms listening to it hear silence", display_name(local));
-                self.stop_player(&mut out);
-            }
-            return out;
+        if self.selected == Some(local) {
+            self.selected = None;
         }
-        let ours_on_link = match &self.machine {
-            Machine::AudioMaster(_) => true,
-            Machine::SourceCenter(sc) => sc.distributing() && sc.current_source() == self.map.ml_source(local),
-        };
-        if ours_on_link {
-            info!("{} ended: standby", display_name(local));
-            out = self.standby(now);
-            // Link rooms still listening (audio master) keep the source, but it has nothing to play.
+        if self.playing == Some(local) {
+            info!("{} ended; the player stops, the room stays as it is", display_name(local));
             self.stop_player(&mut out);
-            return out;
         }
-        // Link source whose room master never connected us, or switched to something else.
-        info!("{} ended; the room's master is on another source, leaving it be", display_name(local));
-        self.selected = None;
-        if let Machine::SourceCenter(sc) = &mut self.machine {
-            sc.set_local_playback(false);
-        }
-        self.stop_player(&mut out);
         out
     }
 
