@@ -1,7 +1,8 @@
-From c5069dd0d9e89cdf803e21c26a817914c35389cf Mon Sep 17 00:00:00 2001
+From bfb8581b58c4801096fe44a7af3bbd5abce10c07 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Tue, 1 Dec 2026 19:40:00 +0000
-Subject: [PATCH] EXA: wait for the scanline before copies to the screen (IGA2)
+Subject: [PATCH 14/17] EXA: wait for the scanline before copies to the screen
+ (IGA2)
 
 Broken: without DRM there is no vblank event, so copies to the screen
 pixmap (the back-to-front copy of a double-buffered client) started
@@ -30,8 +31,8 @@ screen median 3.9 -> 4.5 ms, p90 5.6 -> 11 ms.
 ---
  src/via_driver.c |  9 +++++
  src/via_driver.h |  1 +
- src/via_exa_h2.c | 90 ++++++++++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 100 insertions(+)
+ src/via_exa_h2.c | 92 ++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 102 insertions(+)
 
 diff --git a/src/via_driver.c b/src/via_driver.c
 index 74f97ac..d8022a0 100644
@@ -87,10 +88,19 @@ index 2166c6a..d54582b 100644
  #ifdef HAVE_DRI
      struct buffer_object *texAGPBuffer;
 diff --git a/src/via_exa_h2.c b/src/via_exa_h2.c
-index 982fad3..efc8bba 100644
+index 982fad3..7249620 100644
 --- a/src/via_exa_h2.c
 +++ b/src/via_exa_h2.c
-@@ -252,6 +252,90 @@ viaExaPrepareCopy_H2(PixmapPtr pSrcPixmap, PixmapPtr pDstPixmap, int xdir,
+@@ -36,6 +36,8 @@
+ #include <X11/Xarch.h>
+ #include "miline.h"
+ 
++#include <unistd.h>
++
+ #include "via_driver.h"
+ #include "via_regs.h"
+ #include "via_dmabuffer.h"
+@@ -252,6 +254,90 @@ viaExaPrepareCopy_H2(PixmapPtr pSrcPixmap, PixmapPtr pDstPixmap, int xdir,
      return TRUE;
  }
  
@@ -181,7 +191,7 @@ index 982fad3..efc8bba 100644
  void
  viaExaCopy_H2(PixmapPtr pDstPixmap, int srcX, int srcY, int dstX, int dstY,
                  int width, int height)
-@@ -276,6 +360,12 @@ viaExaCopy_H2(PixmapPtr pDstPixmap, int srcX, int srcY, int dstX, int dstY,
+@@ -276,6 +362,12 @@ viaExaCopy_H2(PixmapPtr pDstPixmap, int srcX, int srcY, int dstX, int dstY,
      }
      val = VIA_PITCH_ENABLE | (dstPitch >> 3) << 16 | (tdc->srcPitch >> 3);
  
