@@ -350,8 +350,18 @@ impl Ui {
         let Some(level) = self.level_of(z) else { return };
         let (scroll, cursor, alphabetical) = (level.scroll, level.cursor, level.alphabetical);
         let current = level.items.get(cursor).copied();
-        let rows: Vec<(usize, Item)> =
-            level.items.iter().enumerate().filter(|(i, _)| (*i as f32 - scroll).abs() < 5.0).map(|(i, it)| (i, *it)).collect();
+        // only the rows on screen: N.RADIO's NAMES has ~58,000
+        let lo = (scroll - 5.0).ceil().max(0.0) as usize;
+        let hi = ((scroll + 5.0).floor().max(-1.0) + 1.0) as usize;
+        let rows: Vec<(usize, Item)> = level
+            .items
+            .iter()
+            .enumerate()
+            .skip(lo)
+            .take(hi.saturating_sub(lo))
+            .filter(|(i, _)| (*i as f32 - scroll).abs() < 5.0)
+            .map(|(i, it)| (i, *it))
+            .collect();
         if let Some(item) = current {
             self.paint_selection(s, item, opacity, false);
         }

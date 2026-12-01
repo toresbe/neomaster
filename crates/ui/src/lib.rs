@@ -59,9 +59,21 @@ pub enum Effect {
     SettingsOpened,
     /// Play this N.RADIO preset (GO on the PRESETS list).
     PlayPreset(u8),
+    /// Play this station from the N.RADIO directory (GENRES, COUNTRIES, LANGUAGES, NAMES).
+    PlayStation(StationPick),
     /// A choice was made in the SETTINGS menu: these are the settings now. The core saves them
     /// and applies what changed.
     SettingsChanged(Box<settings::Settings>),
+}
+
+/// A directory station picked on the panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StationPick {
+    pub name: String,
+    /// Music Assistant's item (`radiobrowser://radio/<uuid>`).
+    pub uri: String,
+    /// The stream itself, if Music Assistant cannot play the item.
+    pub url: String,
 }
 
 /// What the panel's buttons do on the now-playing view (Tore's ask after the first BM5 test:
@@ -105,6 +117,11 @@ enum Root {
     Mode,
     /// N.RADIO's numbered presets.
     Presets,
+    /// The N.RADIO directory by genre, country, language, and all stations by name.
+    RadioGenres,
+    RadioCountries,
+    RadioLanguages,
+    RadioNames,
     /// A SETTINGS section; its content is [`settings::menu`]'s.
     Settings(settings::menu::SectionId),
 }
@@ -126,13 +143,17 @@ pub fn n_music_zones() -> Vec<Zone> {
     ]
 }
 
-/// N.RADIO: the numbered presets and MODE, now-playing at both ends.
+/// N.RADIO: the numbered presets, the station directory and MODE, now-playing at both ends.
 pub fn n_radio_zones() -> Vec<Zone> {
     use ViewKind::*;
     let z = |name, kind, root| Zone { name, kind, root };
     vec![
         z("NOW PLAYING", NowPlaying, Root::None),
         z("PRESETS", List, Root::Presets),
+        z("GENRES", List, Root::RadioGenres),
+        z("COUNTRIES", List, Root::RadioCountries),
+        z("LANGUAGES", List, Root::RadioLanguages),
+        z("NAMES", List, Root::RadioNames),
         z("MODE", Menu, Root::Mode),
         z("NOW PLAYING", NowPlaying, Root::None),
     ]
@@ -193,6 +214,17 @@ enum Item {
     Source(&'static str),
     /// An N.RADIO preset (index into the preset list).
     Preset(usize),
+    /// A genre, country or language of the N.RADIO directory (index into its list).
+    RadioGroup(RadioList, u32),
+    /// A station of the N.RADIO directory (index into its stations).
+    Station(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RadioList {
+    Genres,
+    Countries,
+    Languages,
 }
 
 struct Level {
@@ -314,6 +346,8 @@ pub struct Ui {
     radio_source: &'static str,
     /// N.RADIO's presets: number and name, by number.
     presets: Vec<(u8, String)>,
+    /// The N.RADIO station directory (empty until loaded).
+    radio_dir: Arc<radio::directory::Directory>,
     /// The SETTINGS menu and the settings it shows.
     settings_menu: settings_menu::SettingsMenu,
 }
@@ -362,6 +396,7 @@ impl Ui {
             sources: SOURCES.to_vec(),
             radio_source: "N.RADIO",
             presets: Vec::new(),
+            radio_dir: Arc::default(),
             settings_menu: settings_menu::SettingsMenu::default(),
         };
         ui.reset_stacks();
@@ -408,6 +443,17 @@ impl Ui {
             }
             Root::Mode => Level::new(self.sources.iter().copied().map(Item::Source).collect()),
             Root::Presets => Level::new((0..self.presets.len()).map(Item::Preset).collect()),
+            Root::RadioGenres => {
+                Level::new((0..self.radio_dir.genres.len() as u32).map(|i| Item::RadioGroup(RadioList::Genres, i)).collect())
+            }
+            Root::RadioCountries => sorted(Level::new(
+                (0..self.radio_dir.countries.len() as u32).map(|i| Item::RadioGroup(RadioList::Countries, i)).collect(),
+            )),
+            Root::RadioLanguages => sorted(Level::new(
+                (0..self.radio_dir.languages.len() as u32).map(|i| Item::RadioGroup(RadioList::Languages, i)).collect(),
+            )),
+            // the directory's stations are stored in name order
+            Root::RadioNames => sorted(Level::new((0..self.radio_dir.stations.len() as u32).map(Item::Station).collect())),
             // the settings sections keep their own place (settings_menu)
             Root::Settings(_) => Level::new(vec![]),
         }
@@ -482,6 +528,17 @@ impl Ui {
             Item::Queued(q) => self.queue.get(q).map(|e| e.title.clone()).unwrap_or_default(),
             Item::Label(s) | Item::Source(s) => s.to_string(),
             Item::Preset(i) => self.presets.get(i).map(|(n, name)| format!("{n}  {name}")).unwrap_or_default(),
+            Item::RadioGroup(l, i) => self.radio_group(l, i).map(|c| c.name.clone()).unwrap_or_default(),
+            Item::Station(i) => self.radio_dir.stations.get(i as usize).map(|s| s.name.to_string()).unwrap_or_default(),
+        }
+    }
+
+    fn radio_group(&self, list: RadioList, i: u32) -> Option<&radio::directory::Category> {
+        let d = &self.radio_dir;
+        match list {
+            RadioList::Genres => d.genres.get(i as usize),
+            RadioList::Countries => d.countries.get(i as usize),
+            RadioList::Languages => d.languages.get(i as usize),
         }
     }
 
@@ -514,6 +571,9 @@ impl Ui {
                 Some(l)
             }
             Item::Label(_) => Some(Level::new(vec![])),
+            Item::RadioGroup(l, i) => {
+                Some(Level::new(self.radio_group(l, i)?.stations.iter().map(|s| Item::Station(*s)).collect()))
+            }
             _ => None,
         }
     }
@@ -532,6 +592,17 @@ impl Ui {
         if let Some(z) = self.zones.iter().position(|z| z.root == Root::Presets) {
             let cursor = self.stacks[z][0].cursor.min(l.items.len().saturating_sub(1));
             self.stacks[z] = vec![Level { cursor, scroll: cursor as f32, ..l }];
+        }
+    }
+
+    /// The N.RADIO station directory, for GENRES, COUNTRIES, LANGUAGES and NAMES. Shared, not
+    /// copied: the lists are built once when it is loaded.
+    pub fn set_radio_directory(&mut self, dir: Arc<radio::directory::Directory>) {
+        self.radio_dir = dir;
+        for (z, zone) in self.zones.iter().enumerate() {
+            if matches!(zone.root, Root::RadioGenres | Root::RadioCountries | Root::RadioLanguages | Root::RadioNames) {
+                self.stacks[z] = vec![self.root_level(zone.root)];
+            }
         }
     }
 
@@ -843,6 +914,29 @@ impl Ui {
                 self.now = self.guess_now_playing(item);
                 self.idle.set_playing(true);
                 vec![Effect::Play(req)]
+            }
+            // GO on a genre, country or language opens it, as LEFT does
+            Some(item @ Item::RadioGroup(..)) => {
+                let z = self.zone_index();
+                match self.drill(item) {
+                    Some(level) => {
+                        self.stacks[z].push(level);
+                        vec![Effect::Click]
+                    }
+                    None => vec![],
+                }
+            }
+            Some(Item::Station(i)) => {
+                let Some(st) = self.radio_dir.stations.get(i as usize) else { return vec![] };
+                let pick = StationPick { name: st.name.to_string(), uri: st.uri(), url: st.url.to_string() };
+                self.now = Some(NowPlaying {
+                    title: pick.name.clone(),
+                    artist: format!("N.RADIO · {}", st.country),
+                    playing: true,
+                    ..Default::default()
+                });
+                self.idle.set_playing(true);
+                vec![Effect::Click, Effect::PlayStation(pick)]
             }
             Some(Item::Preset(i)) => {
                 let Some((n, name)) = self.presets.get(i).cloned() else { return vec![] };
@@ -1668,6 +1762,62 @@ mod tests {
         ui.show_source_zones(false, ms(12_000));
         assert!(!ui.in_radio());
         assert!(ui.zones.iter().any(|z| z.name == "ARTISTS"));
+    }
+
+    fn go(ui: &mut Ui, t: u64) -> Vec<Effect> {
+        ui.input(Input::Pressed(Button::Go), ms(t));
+        ui.input(Input::Released(Button::Go), ms(t + 1))
+    }
+
+    fn directory() -> Arc<radio::directory::Directory> {
+        use radio::directory::{genres_of, DirStation, Directory, Row};
+        let row = |name: &str, country: &str, tags: &str, pop: u32| Row {
+            station: DirStation {
+                name: name.into(),
+                uuid: name.into(),
+                url: format!("http://{name}").into(),
+                country: country.into(),
+            },
+            genres: genres_of(tags),
+            languages: "German".into(),
+            popularity: pop,
+        };
+        Arc::new(Directory::build(
+            vec![
+                row("Bayern 3", "Germany", "pop", 10),
+                row("Deutschlandfunk", "Germany", "news", 500),
+                row("SWR3", "Germany", "pop", 90),
+            ],
+            1,
+        ))
+    }
+
+    /// The directory on the N.RADIO arc: GENRES opens a genre (GO or LEFT), its stations come
+    /// most popular first, and GO plays one through Music Assistant's Radio Browser item.
+    #[test]
+    fn n_radio_browses_the_directory() {
+        let mut ui = ui_at(92);
+        ui.set_radio_directory(directory());
+        ui.input(Input::MenuWheel(STEP), ms(1)); // N.RADIO
+        go(&mut ui, 2);
+        let zones = n_radio_zones();
+        let genres = zones.iter().position(|z| z.root == Root::RadioGenres).unwrap();
+        ui.input(Input::Pointer(zone_pointer(&zones, genres)), ms(10_000));
+        assert_eq!(ui.zone().name, "GENRES");
+        assert_eq!(ui.label(ui.current_item().unwrap()), "News");
+        ui.input(Input::MenuWheel(STEP), ms(10_010)); // Pop
+        assert_eq!(go(&mut ui, 10_020), vec![Effect::Click]);
+        assert_eq!(ui.label(ui.current_item().unwrap()), "SWR3", "most popular first");
+        let fx = go(&mut ui, 10_040);
+        assert!(
+            matches!(&fx[..], [Effect::Click, Effect::PlayStation(p)] if p.uri == "radiobrowser://radio/SWR3" && p.url == "http://SWR3"),
+            "{fx:?}"
+        );
+        let names = zones.iter().position(|z| z.root == Root::RadioNames).unwrap();
+        ui.input(Input::Pointer(zone_pointer(&zones, names)), ms(20_000));
+        assert_eq!(ui.zone().name, "NAMES");
+        assert_eq!(ui.label(ui.current_item().unwrap()), "Bayern 3");
+        assert!(!ui.scene(ms(21_000)).items.is_empty());
     }
 
     #[test]

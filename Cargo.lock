@@ -1452,6 +1452,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml",
+ "ureq",
 ]
 
 [[package]]
@@ -2032,6 +2033,7 @@ version = "0.1.0"
 dependencies = [
  "bs5-panel",
  "log",
+ "radio",
  "render",
  "settings",
 ]

@@ -53,6 +53,8 @@ pub enum Event {
     /// The screen needs redrawing (window exposed).
     Redraw,
     /// The N.RADIO actor matched preset `number`'s name to this Music Assistant station.
+    /// The N.RADIO station directory was loaded (at start-up, and after each refresh).
+    RadioDirectory(std::sync::Arc<radio::directory::Directory>),
     RadioResolved {
         number: u8,
         uri: String,
@@ -164,6 +166,8 @@ pub struct Core<P: PanelOut, A: AuxOut, Q: Pc2Out> {
     radio_playing: u8,
     /// A preset picked on the panel while N.RADIO waits to be connected (link source role).
     radio_pending: Option<u8>,
+    /// The same for a directory station.
+    radio_pending_station: Option<ui::StationPick>,
     settings: settings::Settings,
     settings_out: Option<Box<dyn SettingsOut>>,
     /// The core's own event sender, for work it hands to a blocking thread.
@@ -219,6 +223,7 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
             radio_out: Box::new(NoRadio),
             radio_playing: 0,
             radio_pending: None,
+            radio_pending_station: None,
             settings: settings::Settings::default(),
             settings_out: None,
             events: None,
@@ -641,6 +646,27 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
         self.link_out(out, now);
     }
 
+    /// A directory station picked on the panel: N.RADIO playing it.
+    fn radio_station(&mut self, pick: ui::StationPick, now: Time) {
+        if self.link.snapshot().playing == Some(LocalSource::NRadio) {
+            self.radio_play_station(pick);
+            return;
+        }
+        self.radio_pending = None;
+        self.radio_pending_station = Some(pick);
+        let out = self.link.select_source(LocalSource::NRadio, now);
+        self.link_out(out, now);
+    }
+
+    fn radio_play_station(&mut self, pick: ui::StationPick) {
+        // not a preset: the tuner forgets its number, and the same preset can be picked again
+        self.tuner.stopped();
+        self.radio_playing = RADIO_STATION;
+        self.radio_took_queue = true;
+        self.tap.emit("radio", || json!({ "station": pick.name, "uri": pick.uri }));
+        self.radio_out.send(RadioCmd::PlayStation(pick));
+    }
+
     /// Carry out what the link glue decided: PC2 messages to the actor, player effects here.
     fn link_out(&mut self, out: Outputs, now: Time) {
         // A room that connects N.RADIO at a channel (a timer's preset) sends both; start that
@@ -665,7 +691,11 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
                 AppEffect::Play(s) => {
                     info!("play {}", link::display_name(s));
                     self.ui.set_playing(true);
-                    if s == LocalSource::NRadio {
+                    if s == LocalSource::NRadio && radio_channel.is_none() && self.radio_pending_station.is_some() {
+                        let pick = self.radio_pending_station.take().unwrap();
+                        self.radio_play_station(pick);
+                    } else if s == LocalSource::NRadio {
+                        self.radio_pending_station = None;
                         let tune = match radio_channel.or(self.radio_pending.take()) {
                             Some(n) => self.tuner.channel(n).or_else(|| self.tuner.resume()),
                             None => self.tuner.resume(),
@@ -815,6 +845,10 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
                         self.link_out(out, now);
                     }
                 }
+                Effect::PlayStation(pick) => {
+                    info!("N.RADIO station {} picked on the panel", pick.name);
+                    self.radio_station(pick, now);
+                }
                 Effect::PlayPreset(n) => {
                     info!("N.RADIO preset {n} picked on the panel");
                     self.radio_preset(n, now);
@@ -908,6 +942,16 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
             Event::AuxCard(card) => {
                 self.aux_card(card);
                 return false;
+            }
+            Event::RadioDirectory(dir) => {
+                info!(
+                    "N.RADIO directory: {} stations, {} genres, {} countries, {} languages",
+                    dir.stations.len(),
+                    dir.genres.len(),
+                    dir.countries.len(),
+                    dir.languages.len()
+                );
+                self.ui.set_radio_directory(dir);
             }
             Event::RadioResolved { number, uri } => {
                 if self.tuner.presets_mut().set_uri(number, &uri) {
@@ -1196,6 +1240,9 @@ pub async fn poll_aux_card_choice(events: mpsc::UnboundedSender<Event>, choice: 
     }
 }
 
+/// `radio_playing` while a directory station (not a preset) plays.
+const RADIO_STATION: u8 = 0xff;
+
 /// The PRESETS list as the panel shows it.
 fn radio_list(tuner: &radio::Tuner) -> Vec<(u8, String)> {
     tuner.presets().iter().map(|p| (p.number, p.label().to_string())).collect()
@@ -1426,6 +1473,37 @@ mod tests {
             core.effects(vec![Effect::SelectSource("N.MUSIC")], t);
             assert_eq!(core.ui.plain_source(), None, "{role:?}");
         }
+    }
+
+    /// A directory station picked on the panel: N.RADIO is selected and that station plays,
+    /// not the last preset; a preset afterwards plays again, even the one that played before.
+    #[test]
+    fn a_directory_station_plays_instead_of_the_last_preset() {
+        let (scene_tx, _scene_rx) = render::mailbox::channel();
+        let (pc2_tx, _pc2_rx) = mpsc::unbounded_channel::<Pc2Cmd>();
+        let (radio_tx, mut radio_rx) = mpsc::unbounded_channel::<RadioCmd>();
+        let link = Link::new(link::Config::new(LinkRole::AudioMaster));
+        let mut core = Core::new(Ui::new(ui::fake::Library::generate()), NoPanel, NoAux, link, pc2_tx, scene_tx)
+            .with_tap(Tap::new())
+            .with_radio(radio::Tuner::new(presets()), radio_tx);
+        let t = Duration::from_secs(1);
+        core.event(Event::Pc2Connected, t);
+        let pick = ui::StationPick { name: "SWR3".into(), uri: "radiobrowser://radio/x".into(), url: "http://swr3".into() };
+        core.effects(vec![Effect::PlayStation(pick.clone())], t);
+        core.effects(vec![Effect::PlayPreset(12)], t);
+        core.effects(vec![Effect::PlayStation(pick.clone())], t);
+        core.effects(vec![Effect::PlayPreset(12)], t);
+        let mut cmds = vec![];
+        while let Ok(c) = radio_rx.try_recv() {
+            if !matches!(c, RadioCmd::Save(_)) {
+                cmds.push(c);
+            }
+        }
+        let p12 = |c: &RadioCmd| matches!(c, RadioCmd::Play(p) if p.number == 12);
+        assert!(
+            matches!(&cmds[..], [RadioCmd::PlayStation(a), b, RadioCmd::PlayStation(_), d] if *a == pick && p12(b) && p12(d)),
+            "{cmds:?}"
+        );
     }
 
     /// Run `events` through a core in `role` with the made-up library and N.MUSIC wired to a
