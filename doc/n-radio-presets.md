@@ -11,11 +11,12 @@ each preset as a Music Assistant (MA) radio station on the BM5's MA player.
 | A room asks us (audio master) for N.RADIO at a channel | GOTO_SOURCE / LINK_CONNECT_COMMAND_1, byte 2 (`link_connect::requested_channel`) | `AudioMaster` -> `Effect::SourceChannel` |
 | Beo4 digits, ▲ ▼ in a link room | SOURCE_CONTROL `<source> <key>` | `Effect::SourceKey` |
 | Beo4 digits, ▲ ▼ at the BM5 (audio master) | the PC2's IR eye | `Link::ir_key` -> `AppEffect::SourceKey` |
-| The panel | `Core::radio_preset` (debug: `neomaster debug radio N`) | the panel's N.RADIO list is not drawn yet |
+| The panel | MODE > N.RADIO swaps the arc to NOW PLAYING, PRESETS, MODE; GO on a preset (`ui::Effect::PlayPreset`) | `Core::radio_preset` (debug: `neomaster debug radio N`) |
 
 `radio::Tuner` turns these into a preset: a channel plays that preset; a digit plays at once
 unless a longer preset could follow (1 then 2 within 1.5 s = 12); ▲ ▼ step to the next defined
 preset, wrapping. N.RADIO picked without a number resumes the last preset (saved), else the first.
+The arc follows N.RADIO started from a link room or the remote too (`Ui::show_source_zones`).
 When a room connects N.RADIO with a channel, the core starts that preset directly, not the last
 one first. A repeat request for the preset already playing (the timer's follow-up GOTO_SOURCE)
 changes nothing.

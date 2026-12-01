@@ -237,6 +237,7 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
     pub fn with_radio(mut self, tuner: radio::Tuner, out: impl RadioOut + 'static) -> Self {
         self.tuner = tuner;
         self.radio_out = Box::new(out);
+        self.ui.set_radio_presets(radio_list(&self.tuner));
         self
     }
 
@@ -688,6 +689,8 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
                     }
                     // A.AUX is a line in: now-playing shows only its name.
                     self.ui.set_plain_source((s == LocalSource::AAux).then_some("A.AUX"));
+                    // the arc follows a source a link room or the remote picked
+                    self.ui.show_source_zones(s == LocalSource::NRadio, now);
                     let fx = if s == LocalSource::AAux {
                         if self.aux.card().is_none() {
                             info!("A.AUX: waiting for a USB sound card (\"USB Audio CODEC\")");
@@ -811,6 +814,10 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
                         let out = self.link.select_source(local, now);
                         self.link_out(out, now);
                     }
+                }
+                Effect::PlayPreset(n) => {
+                    info!("N.RADIO preset {n} picked on the panel");
+                    self.radio_preset(n, now);
                 }
                 Effect::Standby => {
                     info!("standby");
@@ -1187,6 +1194,11 @@ pub async fn poll_aux_card_choice(events: mpsc::UnboundedSender<Event>, choice: 
             return;
         }
     }
+}
+
+/// The PRESETS list as the panel shows it.
+fn radio_list(tuner: &radio::Tuner) -> Vec<(u8, String)> {
+    tuner.presets().iter().map(|p| (p.number, p.label().to_string())).collect()
 }
 
 /// Look for the A.AUX card every [`AUX_POLL`] and tell the core. Ends when the core is gone.
