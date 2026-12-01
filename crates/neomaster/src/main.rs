@@ -25,7 +25,7 @@ use tokio::sync::{mpsc, watch};
 use crate::core::{Core, Event};
 use crate::link::{Link, Pc2Cmd};
 
-const USAGE: &str = "usage: neomaster --sim [--usb] [--panel] [--role ROLE] [--config FILE] [DEBUG OPTIONS]
+const USAGE: &str = "usage: neomaster --sim [--usb] [--panel] [--wheel-lab] [--role ROLE] [--config FILE] [DEBUG OPTIONS]
        neomaster --headless [--role ROLE] [--config FILE] [DEBUG OPTIONS]
        neomaster debug COMMAND   (the debug client; neomaster debug --help)
 
@@ -35,6 +35,8 @@ const USAGE: &str = "usage: neomaster --sim [--usb] [--panel] [--role ROLE] [--c
   --panel     with --sim: read the real BeoSound 5 panel (USB 0cd4:1112) as well as the
               keyboard, and send it clicks and backlight; on the BM5, run fullscreen on the
               panel's own display. Needs root or a udev rule; takes the panel from usbhid
+  --wheel-lab with --sim: try menu-wheel motion models on a made-up library; LEFT / RIGHT
+              cycle them and the active one is named on screen (no music, no AirPlay)
   --headless  no panel or screen: run the Masterlink loop on the real PC2 only (link rooms,
               IR, standby), e.g. on the BM5 before the panel actor exists
   --role ROLE audio-master or link-source, for this run only (default: Settings > Roles >
@@ -183,12 +185,14 @@ fn main() -> ExitCode {
     let mut device = Pc2Device::Simulated;
     let mut mode = None;
     let mut real_panel = false;
+    let mut wheel_lab = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--sim" | "--headless" | "--keys" | "--help" | "-h" => mode = Some(a.as_str()),
             "--usb" => device = Pc2Device::Usb,
             "--panel" => real_panel = true,
+            "--wheel-lab" => wheel_lab = true,
             "--debug" => debug_cfg.socket = Some(debug_cfg.socket.take().unwrap_or_else(debug::default_socket)),
             "--debug-tcp-inject" => debug_cfg.tcp_inject = true,
             "--debug-socket" | "--debug-tcp" | "--debug-record" => {
@@ -233,7 +237,7 @@ fn main() -> ExitCode {
         Startup { settings, persister }
     };
     let result = match mode {
-        Some("--sim") => sim::run(startup(), device, real_panel, &debug_cfg),
+        Some("--sim") => sim::run(startup(), device, real_panel, wheel_lab, &debug_cfg),
         Some("--headless") => headless(startup(), &debug_cfg),
         Some("--keys") => {
             print!("{}", sim::KEYS);
