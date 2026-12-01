@@ -101,3 +101,40 @@ commands. BeoSound5.exe's database labels are annotated in `work/ghidra-bs5exe`
 
 Still unknown: the stock digit timeout, and whether the stock software lets a channel number
 reach into the colour lists.
+
+## The station directory (GENRES, COUNTRIES, LANGUAGES, NAMES)
+
+Beyond the presets, N.RADIO browses Radio Browser's directory of working stations (about
+58,000) on the panel. The stock BM5's own catalogue (66,406 stations in `nradio.db`) is a frozen
+snapshot: of 60 random streams, 45 still answered on 1 Dec 2026. Radio Browser is maintained,
+drops dead streams daily, and Music Assistant plays its stations natively.
+
+How it stays fast on the C7:
+
+- **On disk, not on the network.** `radio::directory::db` keeps the directory in SQLite at
+  `$NEOMASTER_RADIO_DIRECTORY`, else `/var/lib/neomaster/radio-directory.db` (root), else
+  `$XDG_DATA_HOME/neomaster/radio-directory.db`. No list ever waits on Radio Browser or MA.
+- **Fetched in pages, written in one go.** `radio::directory::fetch` reads
+  `/json/stations?hidebroken=true` 10,000 stations at a time (one request for everything gets a
+  502), keeps only name, stream, country, ISO languages, genre mask and popularity, and hands each
+  page to the writer before reading the next. The writer inserts everything in one transaction
+  with one prepared statement into a new file (journal and sync off) and renames it over the old
+  one; a failed refresh leaves the old directory in place.
+- **Loaded once into ready lists.** `db::load` is one sorted query; `Directory::build` makes every
+  genre, country and language list in one pass (most listened first, Radio Browser's recent
+  clicks). The UI shares it (`Arc`) and draws only the rows on screen.
+- **Refreshed in the background.** neomaster loads the file at start-up and refreshes it when it
+  is missing or a week old, on its own thread at nice 19.
+
+Measured on the BM5 (VIA C7-D, bookworm, neomaster running): refresh 38 s, 15.5 MB file, peak
+24 MB RSS; load 1.9 s; 58,767 stations, 29 genres, 224 countries, 138 languages. Desktop:
+refresh 10.6 s, load 0.47 s. `cargo run -p radio --features directory --example directory`
+repeats the measurement.
+
+Genres are the stock N.RADIO's 29 (`nradio.db`'s `genre` table), matched from Radio Browser's
+free-form tags (`radio::directory::genres_of`); stations without a recognised tag are only under
+COUNTRIES, LANGUAGES and NAMES. GO on a station plays its `radiobrowser://radio/<uuid>` item in
+Music Assistant (needs MA's Radio Browser provider), falling back to the bare stream URL.
+
+Not done yet: storing a directory station as a numbered preset from the panel, and a fast way
+through NAMES' 58,000 rows (the wheel moves one row per step there).
