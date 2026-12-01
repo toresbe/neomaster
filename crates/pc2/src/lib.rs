@@ -14,7 +14,7 @@ pub mod mixer;
 pub mod pacer;
 
 pub use device::{Event, Mode, Pc2, Refused};
-pub use fan::FanControl;
+pub use fan::{FanControl, HostTemperatures, Limits};
 pub use frame::{FragmentAssembler, FrameError, Wakeup};
 pub use mixer::{Mixer, MixerState};
 pub use pacer::TelegramPacer;
