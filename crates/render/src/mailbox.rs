@@ -87,6 +87,15 @@ impl<T> Receiver<T> {
     }
 }
 
+impl<T> Receiver<T> {
+    /// The newest value if there is one, without waiting.
+    pub fn try_recv(&self) -> Option<(T, u32)> {
+        let mut st = self.0.lock();
+        let v = st.value.take()?;
+        Some((v, std::mem::take(&mut st.replaced)))
+    }
+}
+
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
         let mut st = self.0.lock();
@@ -128,6 +137,16 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         tx.send(7).unwrap();
         assert_eq!(t.join().unwrap(), Some((7, 0)));
+    }
+
+    #[test]
+    fn try_recv_takes_the_newest_without_waiting() {
+        let (tx, rx) = channel();
+        assert_eq!(rx.try_recv(), None);
+        tx.send(1).unwrap();
+        tx.send(2).unwrap();
+        assert_eq!(rx.try_recv(), Some((2, 1)));
+        assert_eq!(rx.try_recv(), None);
     }
 
     #[test]

@@ -72,9 +72,20 @@ pub fn run(
     // The BM5's server needs 30-50 ms for a full frame and the panel reports every 8 ms, so
     // without the wait frames pile up in the server and the screen trails the pointer by
     // seconds.
+    //
+    // Presents are also spaced at least one panel refresh apart (render::pacing): while waiting,
+    // newer scenes replace the one in hand.
     let render_thread = std::thread::Builder::new().name("render".into()).spawn(move || {
-        while let Some(((made, scene), replaced)) = scene_rx.recv() {
+        let mut pacer = render::pacing::Pacer::from_env();
+        while let Some(((mut made, mut scene), mut replaced)) = scene_rx.recv() {
+            if let Some(due) = pacer.due(Instant::now()) {
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                if let Some(((m, s), r)) = scene_rx.try_recv() {
+                    (made, scene, replaced) = (m, s, replaced + r + 1);
+                }
+            }
             let start = Instant::now();
+            pacer.presented(start);
             if let Err(e) = renderer.render(&scene).and_then(|()| renderer.sync()) {
                 log::error!("render: {e}");
                 return;
