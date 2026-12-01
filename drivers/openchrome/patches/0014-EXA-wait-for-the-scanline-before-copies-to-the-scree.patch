@@ -1,0 +1,199 @@
+From c5069dd0d9e89cdf803e21c26a817914c35389cf Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 19:40:00 +0000
+Subject: [PATCH] EXA: wait for the scanline before copies to the screen (IGA2)
+
+Broken: without DRM there is no vblank event, so copies to the screen
+pixmap (the back-to-front copy of a double-buffered client) started
+whenever they were issued. On the BM5, during a pointer sweep, about 7%
+of neomaster's presents were written while the beam was scanning the
+same rows, showing half old and half new frame.
+
+Found: IGA2 has a scanline counter (3X5.60 bits 7:0, 3X5.61 bits 2:0;
+3X5.61 bit 7 = vertical retrace, bit 6 = active data), documented in the
+VIA programming manual and checked on the CX700: it counts 0-797 at
+60 Hz for the panel's 1024x768 mode. A trace of the beam position before
+and after each copy showed the overlaps.
+
+Fix: before a copy to the screen pixmap, let the engines go idle and
+wait while the beam is inside the destination rows or up to 16 lines
+above them. The 2D blit runs top to bottom about six times faster than
+the beam, so started outside that band it never crosses it. The wait
+sleeps until about 3 ms before the beam leaves the band, then polls
+(the vertical blank is only ~30 lines, 0.6 ms), and gives up after
+25 ms or if the counter stops. Only IGA2 has the counter; copies shown
+on IGA1 don't wait. Option "ScanlineWait" (default on) turns it off.
+
+Measured on the BM5, the same sweep: torn copies 7.4% -> 0.11% (a model
+of blit progress against the beam, from per-copy beam traces); input to
+screen median 3.9 -> 4.5 ms, p90 5.6 -> 11 ms.
+---
+ src/via_driver.c |  9 +++++
+ src/via_driver.h |  1 +
+ src/via_exa_h2.c | 90 ++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 100 insertions(+)
+
+diff --git a/src/via_driver.c b/src/via_driver.c
+index 74f97ac..d8022a0 100644
+--- a/src/via_driver.c
++++ b/src/via_driver.c
+@@ -170,6 +170,7 @@ typedef enum
+     OPTION_EXA_NOCOMPOSITE,
+     OPTION_EXA_SCRATCH_SIZE,
+     OPTION_EXA_TRANSFORM,
++    OPTION_SCANLINE_WAIT,
+     OPTION_SWCURSOR,
+     OPTION_SHADOW_FB,
+     OPTION_ROTATION_TYPE,
+@@ -201,6 +202,7 @@ static OptionInfoRec VIAOptions[] = {
+     {OPTION_EXA_NOCOMPOSITE,     "ExaNoComposite",   OPTV_BOOLEAN, {0}, FALSE},
+     {OPTION_EXA_SCRATCH_SIZE,    "ExaScratchSize",   OPTV_INTEGER, {0}, FALSE},
+     {OPTION_EXA_TRANSFORM,       "ExaTransform",     OPTV_BOOLEAN, {0}, FALSE},
++    {OPTION_SCANLINE_WAIT,       "ScanlineWait",     OPTV_BOOLEAN, {0}, FALSE},
+     {OPTION_SWCURSOR,            "SWCursor",         OPTV_BOOLEAN, {0}, FALSE},
+     {OPTION_SHADOW_FB,           "ShadowFB",         OPTV_BOOLEAN, {0}, FALSE},
+     {OPTION_ROTATION_TYPE,       "RotationType",     OPTV_ANYSTR,  {0}, FALSE},
+@@ -636,6 +638,7 @@ VIASetupDefaultOptions(ScrnInfoPtr pScrn)
+     pVia->NoAccel = FALSE;
+     pVia->noComposite = FALSE;
+     pVia->exaTransform = FALSE;
++    pVia->scanlineWait = TRUE;
+     pVia->useEXA = TRUE;
+     pVia->exaScratchSize = VIA_SCRATCH_SIZE / 1024;
+     pVia->drmmode.hwcursor = TRUE;
+@@ -1292,6 +1295,12 @@ viaPreInit(ScrnInfoPtr pScrn, int flags)
+                        "EXA transformed and bilinear composites %s.\n",
+                        pVia->exaTransform ? "enabled" : "disabled");
+ 
++            from = xf86GetOptValBool(VIAOptions, OPTION_SCANLINE_WAIT,
++                                     &pVia->scanlineWait) ? X_CONFIG : X_DEFAULT;
++            xf86DrvMsg(pScrn->scrnIndex, from,
++                       "Copies to the screen %s for the scanline (IGA2).\n",
++                       pVia->scanlineWait ? "wait" : "do not wait");
++
+             //pVia->exaScratchSize = VIA_SCRATCH_SIZE / 1024;
+             from = xf86GetOptValInteger(VIAOptions, OPTION_EXA_SCRATCH_SIZE,
+                                         &pVia->exaScratchSize)
+diff --git a/src/via_driver.h b/src/via_driver.h
+index 2166c6a..d54582b 100644
+--- a/src/via_driver.h
++++ b/src/via_driver.h
+@@ -279,6 +279,7 @@ typedef struct _VIA {
+     char *              scratchAddr;
+     Bool                noComposite;
+     Bool                exaTransform;
++    Bool                scanlineWait;
+     struct buffer_object *scratchBuffer;
+ #ifdef HAVE_DRI
+     struct buffer_object *texAGPBuffer;
+diff --git a/src/via_exa_h2.c b/src/via_exa_h2.c
+index 982fad3..efc8bba 100644
+--- a/src/via_exa_h2.c
++++ b/src/via_exa_h2.c
+@@ -252,6 +252,90 @@ viaExaPrepareCopy_H2(PixmapPtr pSrcPixmap, PixmapPtr pDstPixmap, int xdir,
+     return TRUE;
+ }
+ 
++/*
++ * Tear-free copies to the screen. Without DRM there is no vblank event, but
++ * IGA2 has a scanline counter (3X5.60/61: count bits 10:0, bit 7 of 61 =
++ * vertical retrace, bit 6 = active data). Before a copy to the screen
++ * pixmap, let the engines go idle and wait while the beam is inside the
++ * rows being written (or just above them), so the blit, which runs top to
++ * bottom faster than the beam, never crosses it. Only IGA2 has the
++ * counter; copies shown on IGA1 don't wait.
++ */
++#define VIA_SCANLINE_LEAD 16        /* lines between deciding and the blit starting */
++#define VIA_SCANLINE_MAX_WAIT 25000 /* us; never hold the server longer */
++
++static int
++viaReadScanline2(vgaHWPtr hwp)
++{
++    CARD8 lo = hwp->readCrtc(hwp, 0x60);
++    CARD8 hi = hwp->readCrtc(hwp, 0x61);
++
++    /* The low byte may have wrapped between the two reads. */
++    if (hwp->readCrtc(hwp, 0x60) < lo) {
++        lo = hwp->readCrtc(hwp, 0x60);
++        hi = hwp->readCrtc(hwp, 0x61);
++    }
++    return lo | ((hi & 0x07) << 8);
++}
++
++static void
++viaWaitScanlineOutside(ScrnInfoPtr pScrn, int y1, int y2)
++{
++    xf86CrtcConfigPtr config = XF86_CRTC_CONFIG_PTR(pScrn);
++    vgaHWPtr hwp = VGAHWPTR(pScrn);
++    xf86CrtcPtr crtc = NULL;
++    int i, top, bottom, vtotal, line, prev = -1, stuck = 0;
++    double lineUs;
++    CARD64 start;
++
++    for (i = 0; i < config->num_crtc; i++) {
++        xf86CrtcPtr c = config->crtc[i];
++        drmmode_crtc_private_ptr iga = c->driver_private;
++
++        if (c->enabled && iga && iga->index == 1) {
++            crtc = c;
++            break;
++        }
++    }
++    if (!crtc || !crtc->mode.VDisplay || !crtc->mode.VTotal ||
++        !crtc->mode.Clock || !crtc->mode.HTotal)
++        return;
++
++    top = y1 - crtc->y - VIA_SCANLINE_LEAD;
++    bottom = y2 - crtc->y;
++    if (bottom <= 0 || y1 - crtc->y >= crtc->mode.VDisplay)
++        return;
++    vtotal = crtc->mode.VTotal;
++    lineUs = crtc->mode.HTotal * 1000.0 / crtc->mode.Clock;
++
++    viaAccelSync(pScrn);
++    start = GetTimeInMicros();
++    for (;;) {
++        int left;
++
++        line = viaReadScanline2(hwp);
++        if (line < top || line >= bottom)
++            break;
++        /* A stopped counter (display off): don't wait for it. */
++        if (line == prev && ++stuck > 1000)
++            break;
++        if (line != prev)
++            stuck = 0;
++        prev = line;
++        if (GetTimeInMicros() - start > VIA_SCANLINE_MAX_WAIT)
++            break;
++        /*
++         * Sleep through most of the wait, but wake about 3 ms early: the
++         * vertical blank is only ~30 lines (0.6 ms) long, and the server can
++         * be scheduled late on the single-core C7.
++         */
++        left = bottom - line;
++        if (left > 200)
++            usleep((left - 150) * lineUs);
++    }
++    (void)vtotal;
++}
++
+ void
+ viaExaCopy_H2(PixmapPtr pDstPixmap, int srcX, int srcY, int dstX, int dstY,
+                 int width, int height)
+@@ -276,6 +360,12 @@ viaExaCopy_H2(PixmapPtr pDstPixmap, int srcX, int srcY, int dstX, int dstY,
+     }
+     val = VIA_PITCH_ENABLE | (dstPitch >> 3) << 16 | (tdc->srcPitch >> 3);
+ 
++    if (pVia->scanlineWait &&
++        pDstPixmap == pDstPixmap->drawable.pScreen->GetScreenPixmap(pDstPixmap->drawable.pScreen)) {
++        int top = (tdc->cmd & VIA_GEC_DECY) ? dstY - height + 1 : dstY;
++        viaWaitScanlineOutside(pScrn, top, top + height);
++    }
++
+     RING_VARS;
+ 
+     BEGIN_RING(16);
+-- 
+2.53.0
+

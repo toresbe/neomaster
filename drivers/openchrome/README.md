@@ -25,6 +25,7 @@ With the full series, Render composites run on the 3D engine. Background and the
 | `0011` | Sends transformed repeating pictures with the bilinear filter to software (the texture unit doesn't wrap bilinear samples) | Always on |
 | `0012` | Draws Render solid-fill pictures (no drawable) as a constant colour, as source or mask, instead of falling back: text with a solid colour, tinted textures, images faded by a solid mask, translucent fills | Always on |
 | `0013` | Picks the 2D engine mode for solid fills by bits per pixel, not depth. Depth 24 (the screen and window-format pixmaps) matched no mode, so every fill on them was done in software | Always on |
+| `0014` | Before a copy to the screen, waits for IGA2's scanline counter to leave the destination rows, so double-buffered presents don't tear. No DRM means no vblank events; the counter is at 3X5.60/61 | On; `Option "ScanlineWait" "false"` turns it off |
 
 **Without 0002,** a transformed source over 400 pixels is drawn as an
 unscaled crop of the image. Patches 0001 and 0002 make neomaster render
@@ -39,7 +40,7 @@ were used along the way and are not included.
 ## Status
 
 The full series runs on the BM5 (2026-11-28, as Debian package
-`1:0.6.0-5+nm9`; 0001-0011 were `+nm8`) with `MigrationHeuristic "always"` and `ExaTransform "true"`.
+`1:0.6.0-5+nm10`; 0001-0011 were `+nm8`, 0012-0013 `+nm9`) with `MigrationHeuristic "always"` and `ExaTransform "true"`.
 X runs in UMS with EXA. The log shows
 `[EXA] Offscreen pixmaps at 0x00641000-0x03800000 (50940 kB)` and
 `EXA transformed and bilinear composites enabled`. Neomaster's Render use
@@ -128,6 +129,37 @@ panel report every 8 ms), input to screen:
 | nm9 (0012, 0013), `"always"` | every report (120/s) | 3.9 ms | 5.7 ms |
 
 Xorg's CPU use during the sweep fell from about 70% to about 30%.
+
+### Tear-free presents (0014)
+
+Neomaster draws into a back buffer and copies the changed rectangles to the
+window, at up to the panel's report rate (8 ms). Without DRM there is no
+vblank event, so each copy started whenever it was issued. A trace of the
+beam position before and after every copy during a pointer sweep showed
+about 7% of copies written while the beam scanned the same rows.
+
+IGA2 has a scanline counter: 3X5.60 holds bits 7:0, 3X5.61 bits 2:0, with
+bit 7 = vertical retrace and bit 6 = active data. On the BM5 it counts
+0-797 at 60 Hz. Before a copy to the screen pixmap, 0014 lets the engines go
+idle and waits while the beam is inside the destination rows or up to 16
+lines above them. The 2D blit runs top to bottom about six times faster than
+the beam, so a copy started outside that band never crosses it.
+
+The vertical blank is only ~30 lines (0.6 ms), so the wait sleeps until
+about 3 ms before the beam leaves the band, then polls. It gives up after
+25 ms, or if the counter stops (display off). Copies shown on IGA1 don't
+wait, because it has no counter.
+
+Same sweep, `"always"`, nm10:
+
+| | Torn copies | Input to screen, median | p90 |
+| --- | --- | --- | --- |
+| `ScanlineWait` off | 7.4% | 3.9 ms | 5.6 ms |
+| `ScanlineWait` on (default) | 0.11% | 4.5 ms | 11 ms |
+
+"Torn" models the blit's progress against the beam, using each copy's
+measured duration and the beam position at its start. The remaining cases
+are waits that gave up.
 
 ## Enabling on the BM5
 
