@@ -2,7 +2,7 @@
 //! so it is ignored by default; run it under Xvfb:
 //!
 //! ```sh
-//! xvfb-run -s "-screen 0 1024x768x24" cargo test -p render --test damage_x11 -- --ignored
+//! xvfb-run -s "-screen 0 1024x768x24" cargo test -p render --test damage_x11 -- --ignored --test-threads=1
 //! ```
 
 #![cfg(feature = "xrender")]
@@ -61,12 +61,14 @@ fn damage_redraw_matches_full_redraw() {
     let mut partial_frames = 0;
     for step in 0..30 {
         let s = scene(step, &beam, &tile);
+        r.take_damaged();
         r.render(&s).unwrap();
         r.sync().unwrap();
+        let damaged = r.take_damaged();
         if step == 0 {
             continue;
         }
-        if r.damaged() < SCREEN_WIDTH as u64 * SCREEN_HEIGHT as u64 {
+        if damaged < SCREEN_WIDTH as u64 * SCREEN_HEIGHT as u64 {
             partial_frames += 1;
         }
         let partial = grab(&r);
@@ -75,7 +77,56 @@ fn damage_redraw_matches_full_redraw() {
         r.sync().unwrap();
         let full = grab(&r);
         let differ = partial.chunks(4).zip(full.chunks(4)).filter(|(a, b)| a[..3] != b[..3]).count();
-        assert_eq!(differ, 0, "step {step}: {differ} pixels differ from a full redraw (last damage {} px)", r.damaged());
+        assert_eq!(differ, 0, "step {step}: {differ} pixels differ from a full redraw (last damage {} px)", damaged);
     }
     assert!(partial_frames > 20, "only {partial_frames} frames were partial");
+}
+
+fn images() -> (std::sync::Arc<Image>, std::sync::Arc<Image>) {
+    let beam = Image::from_fn(601, 101, |x, y| {
+        let a = ((1.0 - (y - 0.5).abs() * 2.0) * (1.0 - x)).clamp(0.0, 1.0);
+        [255, 255, 255, (a * 255.0) as u8]
+    });
+    let tile = Image::from_fn(64, 64, |x, y| [(x * 255.0) as u8, (y * 255.0) as u8, 128, 255]);
+    (beam, tile)
+}
+
+#[test]
+#[ignore = "needs an X server (run under xvfb-run)"]
+fn blend_is_the_average_and_the_next_frame_clears_it() {
+    let mut r = XRenderer::open_window("blend test", SCREEN_WIDTH, SCREEN_HEIGHT).unwrap();
+    let (beam, tile) = images();
+    let full = |r: &mut XRenderer, s: &Scene| {
+        r.invalidator().store(true, std::sync::atomic::Ordering::Relaxed);
+        r.render(s).unwrap();
+        r.sync().unwrap();
+        grab(r)
+    };
+    for step in 1..12 {
+        let (a, b) = (scene(2 * step - 1, &beam, &tile), scene(2 * step, &beam, &tile));
+        r.render_blend(&a, &b).unwrap();
+        r.sync().unwrap();
+        let blended = grab(&r);
+        let (ga, gb) = (full(&mut r, &a), full(&mut r, &b));
+        let mut worst = 0;
+        for i in (0..blended.len()).filter(|i| i % 4 != 3) {
+            let want = (ga[i] as i32 * 128 + gb[i] as i32 * 127 + 127) / 255;
+            worst = worst.max((blended[i] as i32 - want).abs());
+        }
+        assert!(worst <= 2, "step {step}: blend off by {worst} from the average of the two scenes");
+        // A plain frame of the newer scene alone (nothing to redraw in the back buffer) still
+        // takes the blend off the window.
+        r.render_blend(&a, &b).unwrap();
+        r.render(&b).unwrap();
+        r.sync().unwrap();
+        let unmixed = grab(&r);
+        assert_eq!(unmixed, gb, "step {step}: the blend stayed on screen");
+        // A plain frame after a blend shows only its own scene.
+        r.render_blend(&a, &b).unwrap();
+        let c = scene(2 * step + 1, &beam, &tile);
+        r.render(&c).unwrap();
+        r.sync().unwrap();
+        let plain = grab(&r);
+        assert_eq!(plain, full(&mut r, &c), "step {step}: blended pixels left behind");
+    }
 }

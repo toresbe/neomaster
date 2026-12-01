@@ -77,16 +77,25 @@ pub fn run(
     // newer scenes replace the one in hand.
     let render_thread = std::thread::Builder::new().name("render".into()).spawn(move || {
         let mut pacer = render::pacing::Pacer::from_env();
+        // NEOMASTER_BLEND=1: when a newer scene arrives while waiting for the refresh, show the
+        // average of the two instead of only the newer one (smoother motion).
+        let blend = std::env::var_os("NEOMASTER_BLEND").is_some_and(|v| v == "1");
         while let Some(((mut made, mut scene), mut replaced)) = scene_rx.recv() {
+            let mut earlier = None;
             if let Some(due) = pacer.due(Instant::now()) {
                 std::thread::sleep(due.saturating_duration_since(Instant::now()));
                 if let Some(((m, s), r)) = scene_rx.try_recv() {
-                    (made, scene, replaced) = (m, s, replaced + r + 1);
+                    earlier = Some(std::mem::replace(&mut scene, s));
+                    (made, replaced) = (m, replaced + r + 1);
                 }
             }
             let start = Instant::now();
             pacer.presented(start);
-            if let Err(e) = renderer.render(&scene).and_then(|()| renderer.sync()) {
+            let drawn = match earlier.filter(|_| blend) {
+                Some(e) => renderer.render_blend(&e, &scene),
+                None => renderer.render(&scene),
+            };
+            if let Err(e) = drawn.and_then(|()| renderer.sync()) {
                 log::error!("render: {e}");
                 return;
             }
@@ -96,7 +105,7 @@ pub fn run(
                     "wait_us": (start - made).as_micros() as u64,
                     "draw_us": (done - start).as_micros() as u64,
                     "replaced": replaced,
-                    "damaged_px": renderer.damaged(),
+                    "damaged_px": renderer.take_damaged(),
                 });
                 if let Some(p) = renderer.profile() {
                     v["profile"] = json!(p);
