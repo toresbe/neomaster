@@ -1170,7 +1170,7 @@ impl Ui {
             return vec![];
         }
         let pending = self.level().map_or(0.0, |l| l.cursor as f32 - l.scroll) * item as f32;
-        let steps = self.motion.turn(counts, now, pending, item, covers);
+        let steps = self.motion.turn(counts, now, pending, item, covers, len);
         let new = (cursor as i32 + steps).clamp(0, len as i32 - 1) as usize;
         self.motion.unspent(steps, new as i32 - cursor as i32, new == 0, new == len - 1);
         if new == cursor {
