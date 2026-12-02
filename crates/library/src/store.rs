@@ -75,6 +75,8 @@ pub struct Row {
     pub cover_slot: Option<u32>,
     /// Average cover colour, 0xRRGGBB, for fast-scroll placeholders.
     pub cover_rgb: Option<u32>,
+    /// The track-number tag (tracks only).
+    pub track_no: Option<i32>,
 }
 
 /// Letter-jump index: each letter with the list position of its first row.
@@ -138,7 +140,7 @@ CREATE TABLE IF NOT EXISTS covers (
 const ORDER: &str = "ORDER BY i.sort_key, i.name, i.item_id";
 
 const ROW_COLS: &str =
-    "i.kind, i.item_id, i.uri, i.name, i.subtitle, i.letter, i.year, i.duration, i.favorite, i.cover, c.slot, c.avg_rgb";
+    "i.kind, i.item_id, i.uri, i.name, i.subtitle, i.letter, i.year, i.duration, i.favorite, i.cover, c.slot, c.avg_rgb, i.track_no";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -154,6 +156,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         cover: r.get(9)?,
         cover_slot: r.get::<_, Option<i64>>(10)?.map(|v| v as u32),
         cover_rgb: r.get::<_, Option<i64>>(11)?.map(|v| v as u32),
+        track_no: r.get(12)?,
     })
 }
 
@@ -655,6 +658,7 @@ impl Store {
                     cover: r.get(4)?,
                     cover_slot: r.get::<_, Option<i64>>(5)?.map(|v| v as u32),
                     cover_rgb: r.get::<_, Option<i64>>(6)?.map(|v| v as u32),
+                    track_no: None,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;

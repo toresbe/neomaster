@@ -252,7 +252,8 @@ pub fn run(
     };
     let lib = if music.is_some() { ui::Library::empty() } else { ui::fake::Library::generate() };
     let ui = ui::Ui::with_assets(lib, assets);
-    let ui = if wheel_lab { ui.wheel_lab() } else { ui };
+    // the lab needs a list to turn: start browsing N.MUSIC, not in the after-boot MODE list
+    let ui = if wheel_lab { ui.wheel_lab().browsing() } else { ui };
     crate::debug::server::start(&rt, debug_cfg, event_tx.clone(), crate::debug_hello("sim", role, device))?;
     let aux_out = a_aux::loopback::Loopback::new(crate::settings_rt::loopback_config(&startup.settings.aux));
     info!("Masterlink role {role:?}, {device:?} PC2");

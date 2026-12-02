@@ -20,6 +20,8 @@ pub struct Cover {
 
 pub struct Track {
     pub title: String,
+    /// The track-number tag, shown as "N - title" in album and track lists (not in TITLES).
+    pub number: Option<u32>,
     /// The artist names as one line.
     pub artist: String,
     /// The track's album, if that album is in the library.
@@ -100,6 +102,8 @@ pub struct NowPlaying {
     pub cover: Cover,
     /// The large cover for the now-playing view, once fetched.
     pub art: Option<Arc<Image>>,
+    /// The track-number tag, shown as "N - title".
+    pub number: Option<u32>,
     /// Playing (not paused or stopped).
     pub playing: bool,
 }
@@ -108,9 +112,22 @@ pub struct NowPlaying {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct QueueEntry {
     pub title: String,
+    /// The track-number tag, shown as "N - title".
+    pub number: Option<u32>,
     pub artist: String,
     pub uri: Option<String>,
     pub cover: Cover,
+}
+
+/// The play queue as the QUEUE view shows it: the stock lists the whole queue, the tracks that
+/// have played included, with the current one marked.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Queue {
+    pub entries: Vec<QueueEntry>,
+    /// Music Assistant's index of `entries[0]` (the view may start part-way into a long queue).
+    pub first: usize,
+    /// The entry playing now (an index into `entries`).
+    pub current: Option<usize>,
 }
 
 /// What GO asks Music Assistant to play.
@@ -118,6 +135,6 @@ pub struct QueueEntry {
 pub struct PlayRequest {
     /// An artist, album, track or playlist URI.
     pub uri: String,
-    /// Start at this track of the album `uri` (GO on a track inside an album).
+    /// Start at this track of the album `uri` (the remote's resume of an album part-way).
     pub start: Option<String>,
 }

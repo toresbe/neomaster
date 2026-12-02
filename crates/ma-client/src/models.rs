@@ -357,6 +357,8 @@ pub struct NowPlaying {
     pub uri: Option<String>,
     /// The track's album (`library://album/…` when it is in the library).
     pub album_uri: Option<String>,
+    /// The track-number tag.
+    pub track_number: Option<i32>,
     pub duration: Option<f64>,
     pub elapsed: Option<f64>,
     pub elapsed_sampled_at: Option<f64>,
@@ -387,6 +389,7 @@ impl NowPlaying {
                     np.artist = t.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
                     np.album = t.album.as_ref().map(|a| a.name.clone()).unwrap_or_default();
                     np.album_uri = t.album.as_ref().map(|a| a.uri.clone()).filter(|u| !u.is_empty());
+                    np.track_number = t.track_number;
                 } else {
                     np.title = mi.name().to_owned();
                 }

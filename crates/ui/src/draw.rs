@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use render::{Align, Blend, Color, Font, Image, ImageDraw, Rect, Scene};
 
-use crate::{Item, Root, Time, Ui, ViewKind, CONTEXT_ENTRIES, FADE_BLACK, FADE_IN, FADE_OUT, LETTER_HOLD, VOLUME_FADE};
+use crate::{ContextKind, Item, Root, Time, Ui, ViewKind, FADE_BLACK, FADE_IN, FADE_OUT, LETTER_HOLD, VOLUME_FADE};
 
 const CX: f32 = 1153.0;
 const CY: f32 = 384.0;
@@ -211,7 +211,8 @@ impl Ui {
             angle: 0.0,
         });
         let labels = self.label_angles();
-        let current = self.zone_index();
+        // the pointer's label, also while no source is picked and the view stays MODE
+        let current = self.pointer_zone();
         // the label the beam picks lights up as the beam nears it
         let top_first = crate::arc::label_angles(labels.len());
         let lit = labels.len().saturating_sub(1).saturating_sub(crate::arc::label_index(self.beam, top_first));
@@ -285,11 +286,14 @@ impl Ui {
     }
 
     pub(crate) fn is_playing(&self, item: Item) -> bool {
+        if let Item::Queued(q) = item {
+            return self.queue_current == Some(q);
+        }
         let Some(np) = self.now.as_ref() else { return false };
         match item {
             Item::Track(t) => np.uri.as_deref() == Some(self.lib.tracks[t].uri.as_str()),
             Item::Album(a) => np.album_uri.as_deref() == Some(self.lib.albums[a].uri.as_str()),
-            Item::Queued(q) => self.queue.get(q).is_some_and(|e| e.uri.is_some() && e.uri == np.uri),
+            Item::Queued(q) => self.queue_current == Some(q),
             _ => false,
         }
     }
@@ -333,8 +337,11 @@ impl Ui {
 
     fn paint_context(&mut self, s: &mut Scene, opacity: f32) {
         let scroll = self.context_scroll;
-        for (i, e) in CONTEXT_ENTRIES.iter().enumerate() {
-            let colour = match *e {
+        if matches!(self.context_kind, ContextKind::AddTo(_)) {
+            s.text(333, (CY + 5.0) as i32, SMALL as u16, ITEM_GREY.with_opacity(opacity), Align::Left, "ADD TO");
+        }
+        for (i, e) in self.context_entries().iter().enumerate() {
+            let colour = match e.as_str() {
                 "RED" => Color::rgb(255, 0, 0),
                 "GREEN" => Color::rgb(0, 255, 0),
                 "YELLOW" => Color::rgb(255, 255, 0),
@@ -373,7 +380,10 @@ impl Ui {
             return;
         }
         for (i, item) in rows {
-            let label = self.label(item);
+            let label = match self.level_of(z) {
+                Some(l) => self.row_label(l, item),
+                None => self.label(item),
+            };
             let colour = WHITE;
             let marker = self.is_playing(item);
             self.paint_row(s, i as f32 - scroll, &label, colour, colour, opacity, marker);
@@ -459,7 +469,8 @@ impl Ui {
             None => self.art(np.cover),
         };
         s.image(&art, Rect::new(55, 116, 512, 512), opacity);
-        let title = np.title.clone();
+        // paused, PAUSE takes the title's place (stock, C5)
+        let title = if np.playing { crate::text::numbered(np.number, &np.title) } else { "PAUSE".to_string() };
         for (i, line) in wrap(&mut self.font, &title, NP_SIZE, 240.0, 3).into_iter().enumerate() {
             s.text(608, 382 + (i as f32 * 38.5).round() as i32, NP_SIZE, NP_GREY.with_opacity(opacity), Align::Left, line);
         }
@@ -473,19 +484,24 @@ impl Ui {
     }
 
     /// Now-playing for an outside source (AirPlay), laid out like the library's: cover, title
-    /// beside it, "artist / album" below; the source (and the sender, and PAUSED) above the title.
+    /// beside it, "artist / album" below; the source (and the sender) above the title. Paused,
+    /// PAUSE takes the title's place, as on the library's.
     fn paint_external(&mut self, s: &mut Scene, e: &crate::External, opacity: f32) {
         let cover = e.cover.clone().unwrap_or_else(|| self.assets.cover_large.clone());
         s.image(&cover, Rect::new(55, 116, 512, 512), opacity);
         let mut header = e.source.clone();
-        for part in [e.from.as_str(), if e.paused { "PAUSED" } else { "" }] {
-            if !part.is_empty() {
-                header = format!("{header} · {part}");
-            }
+        if !e.from.is_empty() {
+            header = format!("{header} · {}", e.from);
         }
         let header = fit(&mut self.font, &header, SMALL as u16, 400.0);
         s.text(608, 340, SMALL as u16, CAPTION_GREY.with_opacity(opacity), Align::Left, header);
-        let title = if e.title.is_empty() { &e.source } else { &e.title };
+        let title = if e.paused {
+            "PAUSE"
+        } else if e.title.is_empty() {
+            &e.source
+        } else {
+            &e.title
+        };
         for (i, line) in wrap(&mut self.font, title, NP_SIZE, 240.0, 3).into_iter().enumerate() {
             s.text(608, 382 + (i as f32 * 38.5).round() as i32, NP_SIZE, NP_GREY.with_opacity(opacity), Align::Left, line);
         }
