@@ -257,6 +257,16 @@ impl Directory {
     pub fn is_empty(&self) -> bool {
         self.stations.is_empty()
     }
+
+    /// The station Music Assistant plays as `uri` (`radiobrowser://radio/<uuid>`), with its
+    /// first genre (in [`GENRES`] order), for what link rooms are told. A linear scan: call it
+    /// when a station starts, not per frame.
+    pub fn lookup(&self, uri: &str) -> Option<(&DirStation, Option<&str>)> {
+        let uuid = uri.strip_prefix("radiobrowser://radio/")?;
+        let i = self.stations.iter().position(|s| &*s.uuid == uuid)?;
+        let genre = self.genres.iter().find(|g| g.stations.contains(&(i as u32))).map(|g| g.name.as_str());
+        Some((&self.stations[i], genre))
+    }
 }
 
 #[cfg(feature = "directory")]
