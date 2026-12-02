@@ -130,3 +130,85 @@ fn blend_is_the_average_and_the_next_frame_clears_it() {
         assert_eq!(plain, full(&mut r, &c), "step {step}: blended pixels left behind");
     }
 }
+
+fn wait_complete(r: &XRenderer, serial: u32) {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::Event;
+    let conn = r.connection();
+    loop {
+        if let Event::PresentCompleteNotify(c) = conn.wait_for_event().unwrap() {
+            if c.serial == serial {
+                return;
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs an X server (run under xvfb-run)"]
+fn flipped_frames_match_full_redraws() {
+    let mut r = XRenderer::open_window("flip test", SCREEN_WIDTH, SCREEN_HEIGHT).unwrap();
+    assert!(r.enable_flip().unwrap(), "no Present extension");
+    let (beam, tile) = images();
+    for step in 1..16 {
+        let (a, b) = (scene(2 * step - 1, &beam, &tile), scene(2 * step, &beam, &tile));
+        let blend = step % 3 == 0;
+        let serial = r.flip_frame(blend.then_some(&a), &b).unwrap();
+        wait_complete(&r, serial);
+        let shown = grab(&r);
+        // The reference: the copy path's full redraws of the same scenes.
+        r.invalidator().store(true, std::sync::atomic::Ordering::Relaxed);
+        r.render(&b).unwrap();
+        r.sync().unwrap();
+        let gb = grab(&r);
+        let mut worst = 0;
+        if blend {
+            r.invalidator().store(true, std::sync::atomic::Ordering::Relaxed);
+            r.render(&a).unwrap();
+            r.sync().unwrap();
+            let ga = grab(&r);
+            for i in (0..shown.len()).filter(|i| i % 4 != 3) {
+                let want = (ga[i] as i32 * 128 + gb[i] as i32 * 127 + 127) / 255;
+                worst = worst.max((shown[i] as i32 - want).abs());
+            }
+        } else {
+            for i in (0..shown.len()).filter(|i| i % 4 != 3) {
+                worst = worst.max((shown[i] as i32 - gb[i] as i32).abs());
+            }
+        }
+        assert!(worst <= 2, "step {step} (blend {blend}): flipped frame off by {worst}");
+    }
+}
+
+#[test]
+#[ignore = "needs an X server (run under xvfb-run)"]
+fn merged_blend_is_close_to_the_exact_blend() {
+    let mut r = XRenderer::open_window("merge test", SCREEN_WIDTH, SCREEN_HEIGHT).unwrap();
+    let (beam, tile) = images();
+    let full = |r: &mut XRenderer, s: &Scene| {
+        r.invalidator().store(true, std::sync::atomic::Ordering::Relaxed);
+        r.render(s).unwrap();
+        r.sync().unwrap();
+        grab(r)
+    };
+    let (mut total, mut off4, mut worst) = (0usize, 0usize, 0i32);
+    for step in 1..12 {
+        let (a, b) = (scene(2 * step - 1, &beam, &tile), scene(2 * step, &beam, &tile));
+        let merged = full(&mut r, &render::blend::blend(&a, &b));
+        let (ga, gb) = (full(&mut r, &a), full(&mut r, &b));
+        for i in (0..merged.len()).filter(|i| i % 4 != 3) {
+            let want = (ga[i] as i32 + gb[i] as i32 + 1) / 2;
+            let d = (merged[i] as i32 - want).abs();
+            total += 1;
+            if d > 4 {
+                off4 += 1;
+            }
+            worst = worst.max(d);
+        }
+    }
+    let share = off4 as f64 / total as f64;
+    println!("merged blend: {:.3}% of channels more than 4 levels from the exact blend, worst {worst}", share * 100.0);
+    // The test scenes jump much further between samples than the UI does (a tile moves 13 px, the
+    // list 7 px at a time), and moved text is drawn twice at half strength (see render::blend).
+    assert!(share < 0.02, "{:.3}% of channels more than 4 levels off", share * 100.0);
+}

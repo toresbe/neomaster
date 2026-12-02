@@ -24,7 +24,7 @@ env_logger = { version = "0.11", default-features = false, features = ["auto-col
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-x11rb = { version = "0.13", default-features = false, features = ["xkb"] }
+x11rb = { version = "0.13", default-features = false, features = ["xkb", "present", "dri3"] }
 # tokio: the PC2 actor awaits nusb inside the tokio runtime; without it nusb panics on open
 nusb = { version = "0.2", features = ["tokio"] }
 libc = "0.2"

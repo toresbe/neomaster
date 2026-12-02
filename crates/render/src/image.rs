@@ -1,7 +1,7 @@
 //! Images: RGBA bitmaps the backends upload once and keep, keyed by [`Image::id`].
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::Rect;
 
@@ -14,6 +14,7 @@ pub struct Image {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    visible: OnceLock<Option<Rect>>,
 }
 
 impl std::fmt::Debug for Image {
@@ -31,7 +32,7 @@ impl PartialEq for Image {
 impl Image {
     pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Arc<Image> {
         assert_eq!(rgba.len(), width as usize * height as usize * 4, "RGBA buffer size");
-        Arc::new(Image { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), width, height, rgba })
+        Arc::new(Image { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), width, height, rgba, visible: OnceLock::new() })
     }
 
     /// Build an image from a function of the pixel centre, returning straight RGBA.
@@ -75,6 +76,22 @@ impl Image {
             png::ColorType::Indexed => unreachable!("expanded by normalize_to_color8"),
         };
         Ok(Image::new(w, h, rgba))
+    }
+
+    /// The smallest rectangle (in image pixels) holding every pixel that is not fully
+    /// transparent; `None` if all are. Found on first use.
+    pub fn visible(&self) -> Option<Rect> {
+        *self.visible.get_or_init(|| {
+            let (w, h) = (self.width as usize, self.height as usize);
+            let opaque = |x: usize, y: usize| self.rgba[(y * w + x) * 4 + 3] != 0;
+            let row = |y: usize| (0..w).any(|x| opaque(x, y));
+            let top = (0..h).find(|&y| row(y))?;
+            let bottom = (0..h).rev().find(|&y| row(y))?;
+            let col = |x: usize| (top..=bottom).any(|y| opaque(x, y));
+            let left = (0..w).find(|&x| col(x))?;
+            let right = (0..w).rev().find(|&x| col(x))?;
+            Some(Rect::new(left as i32, top as i32, (right - left + 1) as u32, (bottom - top + 1) as u32))
+        })
     }
 
     pub fn id(&self) -> u64 {
