@@ -33,6 +33,10 @@ pub mod node {
     /// PC_1; the MLGW calls a BeoMaster 5 at this address SOURCE_CENTER
     pub const PC_1: u8 = 0xc2;
     pub const SOURCE_CENTER: u8 = PC_1;
+    /// The PC2's own room-node address (as the MLGW logs it, "N02"). The stock BM5 sends its
+    /// long-standby telegrams from here: the LINK_INFO request to the audio master and the
+    /// STANDBY_1 broadcast (2 Dec 2026 PC2 capture).
+    pub const PC2_ROOM: u8 = 0x02;
 }
 
 /// A readable name for a node address (libpc2 `MasterlinkTelegram::node_name`).

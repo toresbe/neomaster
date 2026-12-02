@@ -523,15 +523,28 @@ fn long_standby_as_link_source() {
     h.incoming(&source_connect(0x7a));
     h.clear();
     h.act(|l, now| l.all_standby(now));
-    // the firmware lock (24, granted by IN 44 01), STANDBY_1 to ALL from PC_1, release (e4 01)
-    assert_eq!(h.sim.commands(), vec![vec![0x24], vec![0xe7, 0x01], vec![0xe5, 0x00, 0x00, 0x00, 0x01], vec![0xe4, 0x01]]);
+    // as the stock BM5 (2 Dec 2026): LINK_INFO request to the audio master from node 02, then
+    // the "leaving N.MUSIC" placeholders; nothing else until the audio master answers
     let sent = h.sent(true);
-    assert_eq!(sent[0], [0x80, 0xc2, 0x01, 0x0a, 0x00, 0x00, 0x00, 0x11, 0x00, 0x01]);
-    // then the stopped and idle SOURCE_STATUS, as on a received all standby
+    assert_eq!(sent, vec![vec![0xc1, 0x02, 0x01, 0x0b, 0x00, 0x00, 0x00, 0x04, 0x03, 0x04, 0x0a, 0x01, 0x00]]);
+    let info = h.sim.telegrams();
+    assert_eq!(info.len(), 8);
+    assert_eq!(&info[1][15..22], b"N.MUSIC");
+    assert!(info[5].windows(9).any(|w| w == b"undefined"));
+    assert!(h.sim.commands().is_empty());
+    assert_eq!(h.app, vec![AppEffect::Stop]);
+    // the answer: the lock (24, granted by IN 44 01), released at once, routing off, then
+    // STANDBY_1 to ALL from node 02 and the stopped and idle SOURCE_STATUS
+    h.clear();
+    h.incoming(&[0x02, 0xc1, 0x01, 0x14, 0x00, 0x00, 0x00, 0x04, 0x03, 0x04, 0x01, 0x01, 0x01]);
+    assert_eq!(h.sim.commands(), vec![vec![0x24], vec![0xe4, 0x01], vec![0xe7, 0x01], vec![0xe5, 0x00, 0x00, 0x00, 0x01]]);
+    let sent = h.sent(true);
+    assert_eq!(sent[0], [0x80, 0x02, 0x01, 0x0a, 0x00, 0x00, 0x00, 0x11, 0x00, 0x01]);
     let captured: Vec<Bytes> =
         sc_vectors::LIVE_KITCHEN_AND_STANDBY.iter().filter(|r| r.out && r.t > 21.0).map(|r| r.bytes.to_vec()).collect();
     assert_eq!(sent[1..], captured[..]);
-    assert_eq!(h.app, vec![AppEffect::Stop, AppEffect::Standby]);
+    // the stop blanks the panel and forgets the source, as a release does
+    assert_eq!(h.app, vec![AppEffect::ClearSource, AppEffect::Standby]);
 }
 
 #[test]
@@ -611,6 +624,74 @@ fn track_info_follows_the_connect_and_track_changes() {
     h.clear();
     h.act(|l, now| l.track_info(TrackInfo::unknown(), now));
     assert!(h.sim.telegrams().is_empty());
+}
+
+// ---------------------------------------------------------------- track info (2 Dec 2026 stock run)
+
+fn info_sets(h: &Harness) -> Vec<Vec<Bytes>> {
+    let info: Vec<Bytes> = h.sim.telegrams().into_iter().filter(|t| t[3] == masterlink::protocol::telegram_type::INFO).collect();
+    info.chunks(7).map(|c| c.to_vec()).collect()
+}
+
+#[test]
+fn pause_resends_the_set_with_state_02() {
+    let mut h = Harness::link_source();
+    h.incoming(&source_connect(0x7a));
+    h.clear();
+    h.act(|l, now| l.set_paused(true, now));
+    let sets = info_sets(&h);
+    assert_eq!(sets.len(), 1, "the whole set, once");
+    // METADATA byte 3 (payload offset 3, telegram offset 13): 02 paused
+    assert!(sets[0][1..].iter().all(|t| t[13] == 0x02));
+    h.clear();
+    h.act(|l, now| l.set_paused(true, now));
+    assert!(info_sets(&h).is_empty(), "no change, nothing sent");
+    h.act(|l, now| l.set_paused(false, now));
+    assert!(info_sets(&h)[0][1..].iter().all(|t| t[13] == 0x01));
+}
+
+#[test]
+fn n_radio_station_goes_out_four_times() {
+    let mut h = Harness::link_source();
+    h.act(|l, now| l.radio_info(TrackInfo::radio("News", "Germany", "Deutschlandfunk"), now));
+    assert!(info_sets(&h).is_empty(), "nothing while N.RADIO is not on the link");
+    h.incoming(&source_connect(0xa1));
+    for t in [0.5, 1.0, 1.5, 2.0, 3.0, 5.0] {
+        h.at(t);
+    }
+    let sets = info_sets(&h);
+    assert_eq!(sets.len(), 4);
+    for set in &sets {
+        assert_eq!(&set[0][15..22], b"N.RADIO");
+        // field 1 empty, then genre, country, station name, NONE, Unknown
+        assert_eq!(set[1].len(), 26);
+        assert!(set[2].windows(4).any(|w| w == b"News"));
+        assert!(set[3].windows(7).any(|w| w == b"Germany"));
+        assert!(set[4].windows(15).any(|w| w == b"Deutschlandfunk"));
+    }
+    // a new station: the set again, four times
+    h.clear();
+    h.act(|l, now| l.radio_info(TrackInfo::radio("Classical", "Norway", "NRK Klassisk"), now));
+    for i in 1..=20 {
+        h.at(5.0 + i as f64 * 0.25);
+    }
+    assert_eq!(info_sets(&h).len(), 4);
+}
+
+#[test]
+fn leaving_n_music_for_n_radio_sends_the_placeholders() {
+    let mut h = Harness::link_source();
+    h.act(|l, now| l.select_source(LocalSource::NMusic, now));
+    h.incoming(&source_connect(0x7a));
+    h.clear();
+    h.act(|l, now| l.select_source(LocalSource::NRadio, now));
+    // the N.RADIO key, then N.MUSIC's "nothing known" set (stock, 12:09:57)
+    assert_eq!(h.sent(true), vec![remote_key(beo4::PHONO)]);
+    let sets = info_sets(&h);
+    assert_eq!(sets.len(), 1);
+    assert_eq!(&sets[0][0][15..22], b"N.MUSIC");
+    assert!(sets[0][1].windows(13).any(|w| w == b"Unknown Genre"));
+    assert!(sets[0][4].windows(9).any(|w| w == b"undefined"));
 }
 
 // ---------------------------------------------------------------- AirPlay

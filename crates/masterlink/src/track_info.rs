@@ -154,6 +154,20 @@ impl TrackInfo {
         }
     }
 
+    /// What B&O's N.RADIO sends (2 Dec 2026 capture): field 2 the genre, 3 the country, 4 the
+    /// station name, 5 "NONE", 6 "Unknown". Field 1 carries uninitialised memory in the stock
+    /// software, or nothing; we send nothing.
+    pub fn radio(genre: &str, country: &str, station: &str) -> Self {
+        TrackInfo {
+            genre: String::new(),
+            album: genre.into(),
+            artist: country.into(),
+            title: station.into(),
+            field5: Self::FIELD5_DEFAULT.into(),
+            field6: Self::FIELD6_DEFAULT.into(),
+        }
+    }
+
     pub fn field(&self, f: metadata::Field) -> &str {
         use metadata::Field::*;
         match f {
@@ -188,10 +202,23 @@ pub fn telegrams(from: u8, src: u8, display_name: &str, header: &metadata::Heade
     out
 }
 
-/// Text as BeoIpcML sends it: one byte per character (Delphi AnsiString, Windows-1252 on a BM5).
-/// Latin-1 characters pass through; others become '?'. Cut to `max` characters.
+/// Text as the stock BM5 sends it: one byte per character in B&O's own character table (see
+/// [`bo_char`]), cut to `max` characters.
 fn ansi(s: &str, max: usize) -> Vec<u8> {
-    s.chars().take(max).map(|c| if (c as u32) < 0x100 { c as u8 } else { b'?' }).collect()
+    s.chars().take(max).map(bo_char).collect()
+}
+
+/// One character in B&O's character table. Not Latin-1: the stock N.MUSIC sent "Arvo Pärt" with
+/// ä as 0x91 (2 Dec 2026 PC2 capture). BeoIpcML copies the players' text unchanged, and no
+/// table was found in the 7.04 install, so only the characters seen on the wire are mapped;
+/// TODO: the rest of the table needs a live run with known titles (é ö å æ ø ü ß, curly
+/// quotes). Until then other Latin-1 characters pass through and the rest become '?'.
+pub fn bo_char(c: char) -> u8 {
+    match c {
+        'ä' => 0x91,
+        c if (c as u32) < 0x100 => c as u8,
+        _ => b'?',
+    }
 }
 
 impl crate::SourceCenter {
@@ -281,5 +308,10 @@ mod tests {
             b"Sigur R\xf3s"
         );
         assert_eq!(&metadata::payload(metadata::Field::Artist, 0x7a, &metadata::Header::default(), "坂本")[14..], b"??");
+        // 2 Dec 2026 capture: "Arvo P\x91rt"
+        assert_eq!(
+            &metadata::payload(metadata::Field::Artist, 0x7a, &metadata::Header::default(), "Arvo Pärt")[14..],
+            b"Arvo P\x91rt"
+        );
     }
 }

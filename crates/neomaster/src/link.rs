@@ -13,7 +13,7 @@
 //! | Volume wheel      | PC2 `eb` absolute volume                      | Beo4 VOL UP / DOWN to the room's master, 1 per 4 |
 //! | Pick a source     | play it, speakers on, `set_local_source`      | its Beo4 key to the room's master; play when the master connects us |
 //! | Short standby     | speakers and routing off, `local_standby`     | Beo4 STANDBY to the room's master                |
-//! | Long standby      | `all_standby` (lock, STANDBY_1 to ALL)        | the same, from PC_1 ([`SourceCenter::all_standby`]) |
+//! | Long standby      | `all_standby` (lock, STANDBY_1 to ALL)        | LINK_INFO, lock, STANDBY_1 to ALL from node 02 ([`SourceCenter::all_standby`]) |
 //! | Local IR key      | act on it (held STANDBY = long standby)       | log only: the room's master has its own eye       |
 //! | Link room keys    | to the player                                 | to the player                                    |
 
@@ -172,10 +172,16 @@ pub struct Link {
     muted_volume: Option<u8>,
     last_ui_volume: Option<u8>,
     track: TrackInfo,
+    /// N.RADIO's station (genre, country, name), kept apart: it is what a room that connects
+    /// N.RADIO is told first.
+    radio_track: TrackInfo,
     /// The player is paused: METADATA says so in its state byte (01 playing, 02 paused).
     paused: bool,
     /// A link room just started this source: announce its track after the replies.
     announce: Option<(u8, LocalSource)>,
+    /// N.RADIO: when its track info goes out again (the stock BM5 repeats the set after a
+    /// station starts).
+    repeats: Vec<Time>,
     /// The source center's source before the state machine last ran (what a StopSource stops).
     source_before: u8,
     started: bool,
@@ -204,9 +210,11 @@ impl Link {
             muted_volume: None,
             last_ui_volume: None,
             track: TrackInfo::unknown(),
+            radio_track: TrackInfo::radio("", "", ""),
             paused: false,
             announce: None,
             source_before: 0,
+            repeats: Vec::new(),
             started: false,
             cfg,
         }
@@ -270,8 +278,9 @@ impl Link {
             self.apply(e, out);
         }
         if let Some((src, local)) = self.announce.take() {
-            let track = self.track.clone();
+            let track = self.track_for(local);
             self.send_track_info(src, display_name(local), &track, now, out);
+            self.schedule_repeats(local, now);
         }
     }
 
@@ -346,12 +355,47 @@ impl Link {
         });
     }
 
+    /// The stock N.RADIO sends its track info several times in the first seconds after a station
+    /// starts (2 Dec 2026: sets at 0, 0.66, 1.14 and 1.72 s, then a fifth with the second connect
+    /// reply; another start sent 2 sets 0.6 s apart). We send it 4 times on that schedule.
+    pub const RADIO_REPEATS: [Duration; 3] =
+        [Duration::from_millis(650), Duration::from_millis(1150), Duration::from_millis(1700)];
+
+    fn schedule_repeats(&mut self, local: LocalSource, now: Time) {
+        self.repeats.clear();
+        if local == LocalSource::NRadio {
+            self.repeats.extend(Self::RADIO_REPEATS.iter().map(|d| now + *d));
+        }
+    }
+
+    fn send_repeats(&mut self, now: Time, out: &mut Outputs) {
+        if !self.repeats.iter().any(|t| *t <= now) {
+            return;
+        }
+        self.repeats.retain(|t| *t > now);
+        if !self.resend(now, out) {
+            self.repeats.clear();
+        }
+    }
+
+    /// Source center: if N.MUSIC (or AirPlay, which rides on its slot) is on the link, send
+    /// N.MUSIC's "nothing known" track info, as the stock BM5 does whenever it leaves N.MUSIC.
+    fn leave_n_music(&mut self, now: Time, out: &mut Outputs) {
+        let Some(src) = self.source_center().filter(|sc| sc.distributing()).map(|sc| sc.current_source()) else { return };
+        if let Some(p) = self.playing.filter(|p| matches!(p, LocalSource::NMusic | LocalSource::AirPlay)) {
+            self.send_leaving(src, p, now, out);
+        }
+    }
+
     /// `old` stopped playing on slot `src` while the room stays on it (A.AUX picked over
     /// N.MUSIC): the stock BM5 sends N.MUSIC's "nothing known" track info once (2 Dec, C14).
-    fn send_leaving(&mut self, src: u8, old: LocalSource, now: Time, out: &mut Outputs) {
+    /// Always as N.MUSIC, playing (captured header `00 01 01`).
+    fn send_leaving(&mut self, src: u8, _old: LocalSource, now: Time, out: &mut Outputs) {
         self.track = TrackInfo::unknown();
+        let paused = std::mem::replace(&mut self.paused, false);
         let track = self.track.clone();
-        self.send_track_info(src, display_name(old), &track, now, out);
+        self.send_track_info(src, display_name(LocalSource::NMusic), &track, now, out);
+        self.paused = paused;
     }
 
     fn mixer_out(&mut self, out: &mut Outputs, f: impl FnOnce(&mut Mixer) -> Vec<pc2::Message>) {
@@ -432,6 +476,7 @@ impl Link {
                 Machine::AudioMaster(am) => am.tick(host, now),
                 Machine::SourceCenter(sc) => sc.tick(host, now),
             });
+            self.send_repeats(now, &mut out);
         }
         out
     }
@@ -440,10 +485,11 @@ impl Link {
         if !self.started {
             return None;
         }
-        match &self.machine {
+        let machine = match &self.machine {
             Machine::AudioMaster(am) => am.next_deadline(),
             Machine::SourceCenter(sc) => sc.next_deadline(),
-        }
+        };
+        machine.into_iter().chain(self.repeats.iter().copied()).min()
     }
 
     // ------------------------------------------------------------ intents
@@ -482,6 +528,9 @@ impl Link {
                     }
                 } else {
                     self.remote_key(self.map.beo4_key(local), now, &mut out);
+                    // leaving N.MUSIC for another slot: its placeholders right after the key
+                    // (stock, 2 Dec 12:09:57)
+                    self.leave_n_music(now, &mut out);
                 }
             }
         }
@@ -597,6 +646,7 @@ impl Link {
             Machine::AudioMaster(am) => am.all_standby(host, now),
             Machine::SourceCenter(sc) => sc.all_standby(host, now),
         });
+        self.leave_n_music(now, &mut out);
         self.stop_player(&mut out);
         match self.cfg.role {
             // the source center stops its link source once the telegrams are out, and that
@@ -614,14 +664,43 @@ impl Link {
     pub fn track_info(&mut self, info: TrackInfo, now: Time) -> Outputs {
         let mut out = Outputs::default();
         self.track = info;
-        if let (Some(sc), Some(p)) = (self.source_center(), self.playing) {
-            if sc.distributing() {
-                let src = sc.current_source();
-                let track = self.track.clone();
-                self.send_track_info(src, display_name(p), &track, now, &mut out);
-            }
+        if self.playing != Some(LocalSource::NRadio) && self.resend(now, &mut out) {
+            self.repeats.clear();
         }
         out
+    }
+
+    /// N.RADIO's station changed (see [`TrackInfo::radio`]). While we distribute N.RADIO, the
+    /// rooms get it 4 times in the next 2.5 s, as from the stock BM5.
+    pub fn radio_info(&mut self, info: TrackInfo, now: Time) -> Outputs {
+        let mut out = Outputs::default();
+        if self.radio_track == info {
+            return out;
+        }
+        self.radio_track = info;
+        if self.playing == Some(LocalSource::NRadio) && self.resend(now, &mut out) {
+            self.schedule_repeats(LocalSource::NRadio, now);
+        }
+        out
+    }
+
+    fn track_for(&self, local: LocalSource) -> TrackInfo {
+        if local == LocalSource::NRadio {
+            self.radio_track.clone()
+        } else {
+            self.track.clone()
+        }
+    }
+
+    /// Source center: send the playing source's track info again if we distribute it.
+    fn resend(&mut self, now: Time, out: &mut Outputs) -> bool {
+        let Some(src) = self.source_center().filter(|sc| sc.distributing()).map(|sc| sc.current_source()) else {
+            return false;
+        };
+        let Some(p) = self.playing else { return false };
+        let track = self.track_for(p);
+        self.send_track_info(src, display_name(p), &track, now, out);
+        true
     }
 
     /// The player's state, for the next track info, without sending anything (a new track
@@ -638,13 +717,7 @@ impl Link {
             return out;
         }
         self.paused = paused;
-        if let (Some(sc), Some(p)) = (self.source_center(), self.playing) {
-            if sc.distributing() {
-                let src = sc.current_source();
-                let track = self.track.clone();
-                self.send_track_info(src, display_name(p), &track, now, &mut out);
-            }
-        }
+        self.resend(now, &mut out);
         out
     }
 

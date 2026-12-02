@@ -37,6 +37,9 @@ pub struct SourceCenter {
     local_playback: bool,
     idle_status_pending: bool,
     idle_status_due: Time,
+    /// [`SourceCenter::all_standby`] waits for the audio master's LINK_INFO answer until this
+    /// deadline, then asks for the bus lock.
+    master_present_due: Option<Time>,
     /// [`SourceCenter::all_standby`] waits for the PC2's bus lock grant until this deadline.
     all_standby_due: Option<Time>,
 }
@@ -47,6 +50,9 @@ impl SourceCenter {
     /// How long [`SourceCenter::all_standby`] waits for the bus lock (as `AudioMaster`'s firmware
     /// lock mode).
     pub const LOCK_TIMEOUT: Duration = Duration::from_millis(2000);
+    /// How long [`SourceCenter::all_standby`] waits for the audio master's LINK_INFO answer
+    /// before it asks for the bus lock anyway (the stock BM5 got it in 94 ms).
+    pub const MASTER_PRESENT_TIMEOUT: Duration = Duration::from_millis(500);
 
     pub fn new() -> Self {
         Self::default()
@@ -127,6 +133,10 @@ impl SourceCenter {
             self.idle_status_pending = false;
             Self::send_status_idle(host);
         }
+        if self.master_present_due.is_some_and(|due| now >= due) {
+            warn!("Source center: no LINK_INFO answer from the audio master; asking for the bus lock anyway");
+            self.lock_for_all_standby(host, now);
+        }
         if self.all_standby_due.is_some_and(|due| now >= due) {
             warn!("Source center: no bus lock grant (IN 44) from the PC2; sending all standby anyway");
             self.send_all_standby(host, now);
@@ -136,21 +146,48 @@ impl SourceCenter {
     /// When [`SourceCenter::tick`] next has something to do, if ever.
     pub fn next_deadline(&self) -> Option<Time> {
         let idle = self.idle_status_pending.then_some(self.idle_status_due);
-        [idle, self.all_standby_due].into_iter().flatten().min()
+        [idle, self.master_present_due, self.all_standby_due].into_iter().flatten().min()
     }
 
     /// Long standby from this room (the panel's or a remote's "all off"): switch every node off.
     ///
-    /// Inferred, not captured from a BM5 in this role: a link room does it as a lock round
-    /// (LOCK_MANAGER REQUEST to ALL, which the PC2 firmware runs for us after host command 24)
-    /// followed by `COMMAND STANDBY_1` subtype 1 to ALL with an empty payload (live sniffs: node
-    /// 04 `80 04 01 0a 00 00 00 11 00 01`, the audio master `80 c1 ...` the same). We send it
-    /// from our own address (PC_1), as every other telegram of ours, then stop our source as on
-    /// a received "all standby": the stopped status, then idle.
+    /// As the stock BM5 does it in this role (2 Dec 2026 PC2 capture, S held 3 s), all from the
+    /// PC2's room node 0x02:
+    ///
+    /// ```text
+    /// OUT  c1 02 01 0b 00 00 00 04 03 04 | 0a 01 00   LINK_INFO request to the audio master
+    /// IN   02 c1 01 14 00 00 00 04 03 04 | 01 01 01   its answer (94 ms)
+    /// OUT  24                                         the PC2 runs the lock round (0x5C to ALL)
+    /// IN   44 01                                      granted
+    /// OUT  e4 01, e5 00 00 00 01, e7 01               release the lock, routing off
+    /// OUT  80 02 01 0a 00 00 00 11 00 01              STANDBY_1 to ALL ("RELEASE")
+    /// OUT  STATUS_INFO for our source (stopped), then 0x47 (idle), from PC_1
+    /// ```
+    ///
+    /// The caller sends the "leaving N.MUSIC" track info right after this call, as the stock
+    /// BM5 starts it right after the LINK_INFO request.
     pub fn all_standby(&mut self, host: &mut dyn Host, now: Time) {
-        if self.all_standby_due.is_some() {
+        if self.all_standby_due.is_some() || self.master_present_due.is_some() {
             return;
         }
+        host.send_telegram(Self::make(
+            node::AUDIO_MASTER,
+            tt::REQUEST,
+            pt::LINK_INFO,
+            ml::link_info::SUBTYPE,
+            ml::link_info::request(ml::link_info::node_kind::LINK_ROOM, Self::SYSTEM_CONFIGURATION),
+            0,
+            0,
+            node::PC2_ROOM,
+        ));
+        self.master_present_due = Some(now + Self::MASTER_PRESENT_TIMEOUT);
+    }
+
+    /// B&O's SystemConfiguration for a link room / source center (LINK_INFO request byte 1)
+    const SYSTEM_CONFIGURATION: u8 = 7;
+
+    fn lock_for_all_standby(&mut self, host: &mut dyn Host, now: Time) {
+        self.master_present_due = None;
         self.all_standby_due = Some(now + Self::LOCK_TIMEOUT);
         host.request_bus_lock();
     }
@@ -164,6 +201,10 @@ impl SourceCenter {
 
     fn send_all_standby(&mut self, host: &mut dyn Host, now: Time) {
         self.all_standby_due = None;
+        // B&O releases at once (e4 01) rather than waiting out the firmware's hold, then turns
+        // the routing off, then broadcasts
+        host.release_bus_lock();
+        host.set_ml_distribution(false);
         host.send_telegram(Self::make(
             node::ALL,
             tt::COMMAND,
@@ -172,12 +213,10 @@ impl SourceCenter {
             vec![],
             0,
             0,
-            node::SOURCE_CENTER,
+            node::PC2_ROOM,
         ));
         self.local_playback = false;
         self.stop(host, Announce::Stopped, now);
-        // B&O releases right after its telegrams (e4 01) rather than waiting out the firmware's hold
-        host.release_bus_lock();
     }
 
     /// Something plays locally (e.g. picked on the panel). While set, stopping a link source does
@@ -259,6 +298,16 @@ impl SourceCenter {
                 0,
                 node::SOURCE_CENTER,
             ));
+            return;
+        }
+
+        // the audio master's LINK_INFO answer to our long standby's request: lock next
+        if t.telegram_type == tt::STATUS
+            && t.payload_type == pt::LINK_INFO
+            && t.dest_node == node::PC2_ROOM
+            && self.master_present_due.is_some()
+        {
+            self.lock_for_all_standby(host, now);
             return;
         }
 

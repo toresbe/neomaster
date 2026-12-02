@@ -198,6 +198,8 @@ pub struct Core<P: PanelOut, A: AuxOut, Q: Pc2Out> {
     /// the station.
     music_last: Option<ui::PlayRequest>,
     radio_took_queue: bool,
+    /// The N.RADIO directory, for the genre and country link rooms are told.
+    radio_dir: Option<std::sync::Arc<radio::directory::Directory>>,
 }
 
 impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
@@ -243,6 +245,7 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
             music_external: false,
             music_last: None,
             radio_took_queue: false,
+            radio_dir: None,
         }
     }
 
@@ -673,8 +676,22 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
         // a favourite now: LEFT and RIGHT on now-playing step the favourites
         self.ui.radio_tuned_favourite();
         self.tap.emit("radio", || json!({ "preset": t.preset.number, "name": t.preset.name, "uri": t.preset.uri }));
+        self.radio_link_info(&t.preset.name, &t.preset.uri);
         self.radio_out.send(RadioCmd::Play(t.preset));
         self.radio_save();
+    }
+
+    /// Tell link rooms the station as the stock N.RADIO does: genre, country, name (the
+    /// directory's, where it knows the station).
+    fn radio_link_info(&mut self, name: &str, uri: &str) {
+        let found = self
+            .radio_dir
+            .as_ref()
+            .and_then(|d| d.lookup(uri).map(|(s, g)| (g.unwrap_or("").to_string(), s.country.to_string())));
+        let (genre, country) = found.unwrap_or_default();
+        let now = self.now();
+        let out = self.link.radio_info(TrackInfo::radio(&genre, &country, name), now);
+        self.link_out(out, now);
     }
 
     /// N.RADIO is no longer the source: stop its Music Assistant queue.
@@ -730,6 +747,7 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
         self.radio_playing = RADIO_STATION;
         self.radio_took_queue = true;
         self.tap.emit("radio", || json!({ "station": pick.name, "uri": pick.uri }));
+        self.radio_link_info(&pick.name, &pick.uri);
         self.radio_out.send(RadioCmd::PlayStation(pick));
     }
 
@@ -827,7 +845,7 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
                 AppEffect::ClearSource => {
                     info!("the room released our source; no source chosen now");
                     self.ui.set_plain_source(None);
-                    // TODO(clear_source): self.ui.clear_source(now) once the panel UI has it
+                    self.ui.clear_source(now);
                 }
                 AppEffect::Standby => {
                     let fx = self.ui.blank(now);
@@ -1030,6 +1048,7 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
                     dir.countries.len(),
                     dir.languages.len()
                 );
+                self.radio_dir = Some(dir.clone());
                 self.ui.set_radio_directory(dir);
             }
             Event::RadioResolved { number, uri } => {
