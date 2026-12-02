@@ -1,4 +1,4 @@
-From fcdd59349ee386a9024865fe5436a6b4e58c4043 Mon Sep 17 00:00:00 2001
+From 89740fdc9f5c75cd401c7b135f9e8461a415163c Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 2 Dec 2026 01:41:43 +0100
 Subject: [PATCH] Present page flipping on IGA2 (Option "PageFlip"); stop the
@@ -24,22 +24,31 @@ Fix: with Option "PageFlip", the driver registers Present hooks (UMS):
   pitch; flip waits for the engines (rendering into the pixmap must be
   done), then writes the start address clear of the latch point; unflip
   goes back to the front buffer.
-Flips are only offered in the first server generation: after a server
-reset the flip teardown at the next reset hit an EXA private-key
-assertion, so run X with -noreset.
+
+The driver holds a reference on each flipped pixmap until a later flip or
+an unflip has completed. At server reset or exit the X server frees
+screen-specific privates before calling CloseScreen; Present's CloseScreen
+then destroys the last flip pixmap it still holds, and EXA's DestroyPixmap
+reads its screen-specific pixmap private when it frees a pixmap:
+"dixGetPrivateAddr: Assertion `key->initialized' failed" (found from a
+core dump with the server's debug symbols). With the driver's reference
+that late destroy only drops a reference; the driver leaves its last one
+when the screen closes.
 
 LeaveVT (which the server also calls when it aborts) now restores the
 front buffer and stops the command ring, so a crash can't leave the
 regulator fetching (the next server would refuse to touch the engines).
 
 Tested on the BM5: a Present test client gets 300 flips for 300 frames at
-59.95 Hz, twice in a row, and X shuts down cleanly; neomaster with
-blending: every frame flipped, 60 fps, Xorg CPU 24% -> 11%.
+59.95 Hz, twice in a row; a server reset after a flipping client and a
+SIGTERM while a client is flipping both end cleanly, and flipping works
+again in the next server generation. neomaster with blending: every frame
+flipped, 60 fps, Xorg CPU 24% -> 11%.
 ---
  src/via_driver.c |  26 ++++
  src/via_driver.h |   4 +
- src/via_exa.c    | 311 +++++++++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 341 insertions(+)
+ src/via_exa.c    | 335 +++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 365 insertions(+)
 
 diff --git a/src/via_driver.c b/src/via_driver.c
 index a6ef4d1..098fcba 100644
@@ -150,10 +159,10 @@ index 5742d01..f47ed0b 100644
  void viaFinishInitAccel(ScreenPtr);
  Bool viaOrder(CARD32 val, CARD32 * shift);
 diff --git a/src/via_exa.c b/src/via_exa.c
-index eaff5a9..561fde7 100644
+index eaff5a9..635c891 100644
 --- a/src/via_exa.c
 +++ b/src/via_exa.c
-@@ -1620,3 +1620,314 @@ viaExitAccel(ScreenPtr pScreen)
+@@ -1620,3 +1620,338 @@ viaExitAccel(ScreenPtr pScreen)
          return;
      }
  }
@@ -183,7 +192,27 @@ index eaff5a9..561fde7 100644
 +    int nev;
 +    uint64_t flipEvent;         /* pending flip/unflip event, 0 if none */
 +    PixmapPtr shown;            /* pixmap being scanned out, NULL = front buffer */
++    /*
++     * References the driver holds on flipped pixmaps: the one on screen and
++     * the one a pending flip goes to. At server reset or exit the X server
++     * frees screen-specific privates before CloseScreen, and Present's
++     * CloseScreen then destroys the last flip pixmap it holds; EXA's
++     * DestroyPixmap reads its screen-specific pixmap private when it frees a
++     * pixmap and asserts. With our reference that late destroy only drops a
++     * reference. We drop ours once a later flip or an unflip has completed,
++     * and leave the last one when the screen closes.
++     */
++    PixmapPtr held, heldNext;
 +} vp;
++
++static void
++viaPresentRelease(PixmapPtr *p)
++{
++    if (*p) {
++        dixDestroyPixmap(*p, 0);
++        *p = NULL;
++    }
++}
 +
 +static int
 +viaPresentLine(vgaHWPtr hwp)
@@ -239,6 +268,10 @@ index eaff5a9..561fde7 100644
 +        uint64_t id = vp.flipEvent;
 +
 +        vp.flipEvent = 0;
++        /* The pixmap that was on screen isn't any more (or, after an unflip, neither is). */
++        viaPresentRelease(&vp.held);
++        vp.held = vp.heldNext;
++        vp.heldNext = NULL;
 +        present_event_notify(id, ust, msc);
 +    }
 +    for (i = 0; i < vp.nev;) {
@@ -362,6 +395,8 @@ index eaff5a9..561fde7 100644
 +    viaAccelSync(pScrn);
 +    viaPresentSetStart(pScrn, exaGetPixmapOffset(pixmap));
 +    vp.shown = pixmap;
++    pixmap->refcnt++;
++    vp.heldNext = pixmap;
 +    vp.flipEvent = event_id;
 +    viaPresentArm(pScrn);
 +    return TRUE;
@@ -381,8 +416,14 @@ index eaff5a9..561fde7 100644
 +        uint64_t ust, msc, id = vp.flipEvent;
 +
 +        viaPresentNow(pScrn, &ust, &msc);
++        vp.flipEvent = 0;
++        viaPresentRelease(&vp.held);
++        vp.held = vp.heldNext;
++        vp.heldNext = NULL;
 +        present_event_notify(id, ust, msc);
 +    }
++    /* After the unflip neither flip pixmap is on screen: the timer drops both. */
++    vp.heldNext = NULL;
 +    vp.flipEvent = event_id;
 +    viaPresentArm(pScrn);
 +}
@@ -411,15 +452,6 @@ index eaff5a9..561fde7 100644
 +
 +    if (pVia->KMS || !pVia->pageFlip)
 +        return FALSE;
-+    /*
-+     * The first server generation only: after a server reset the Present
-+     * flip teardown hit an EXA pixmap-private assertion in the next reset.
-+     * (Run X with -noreset.)
-+     */
-+    if (serverGeneration != 1) {
-+        xf86DrvMsg(pScrn->scrnIndex, X_INFO, "PageFlip: only in the first server generation; Present will copy.\n");
-+        return FALSE;
-+    }
 +    memset(&vp, 0, sizeof(vp));
 +    for (i = 0; i < config->num_crtc; i++) {
 +        xf86CrtcPtr c = config->crtc[i];
@@ -454,6 +486,7 @@ index eaff5a9..561fde7 100644
 +    if (vp.shown && pVia->drmmode.front_bo)
 +        viaPresentSetStart(pScrn, pVia->drmmode.front_bo->offset);
 +    TimerFree(vp.timer);
++    /* Leave the held references: destroying pixmaps this late trips EXA (see vp.held). */
 +    memset(&vp, 0, sizeof(vp));
 +}
 +

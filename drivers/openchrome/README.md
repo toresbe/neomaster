@@ -29,7 +29,7 @@ With the full series, Render composites run on the 3D engine. Background and the
 | `0015` | In PCI mode, waits for the command regulator only before 3D vertex data, not before every segment. A fire command that arrives while the previous primitive draws is ignored; state writes are safe to stream | Always on |
 | `0016` | Command ring in AGP memory: all 2D and 3D commands go through a ring the regulator fetches by itself, so the CPU no longer runs in lockstep with the engines. Needs the `via_agpring` module | Off; `Option "AGPRing" "true"` |
 | `0017` | Sleeps between scanline-counter reads during the tear-free wait | Always on |
-| `0018` | Present page flipping on IGA2: flips by rewriting the display start address, which the hardware latches at frame start (tear-free); vblank times from the scanline counter. LeaveVT, also run when X aborts, restores the front buffer and stops the command ring | Off; `Option "PageFlip" "true"`, X with `-noreset` |
+| `0018` | Present page flipping on IGA2: flips by rewriting the display start address, which the hardware latches at frame start (tear-free); vblank times from the scanline counter. LeaveVT, also run when X aborts, restores the front buffer and stops the command ring | Off; `Option "PageFlip" "true"` |
 
 **Without 0002,** a transformed source over 400 pixels is drawn as an
 unscaled crop of the image. Patches 0001 and 0002 make neomaster render
@@ -44,7 +44,7 @@ were used along the way and are not included.
 ## Status
 
 The full series runs on the BM5 (2026-11-28, as Debian package
-`1:0.6.0-5+nm12`; 0001-0011 were `+nm8`, 0012-0013 `+nm9`, 0014 `+nm10`, 0015-0017 `+nm11`) with the `via_agpring` module, `Option "AGPRing" "true"` and `Option "PageFlip" "true"`, with `MigrationHeuristic "always"` and `ExaTransform "true"`.
+`1:0.6.0-5+nm13`; 0001-0011 were `+nm8`, 0012-0013 `+nm9`, 0014 `+nm10`, 0015-0017 `+nm11`) with the `via_agpring` module, `Option "AGPRing" "true"` and `Option "PageFlip" "true"`, with `MigrationHeuristic "always"` and `ExaTransform "true"`.
 X runs in UMS with EXA. The log shows
 `[EXA] Offscreen pixmaps at 0x00641000-0x03800000 (50940 kB)` and
 `EXA transformed and bilinear composites enabled`. Neomaster's Render use
@@ -250,15 +250,25 @@ With `Option "PageFlip"`, the driver registers Present hooks:
 - `flip` waits for the engines (rendering into the pixmap must be
   finished), then writes the start address clear of the latch point.
 
-Flips are only offered in the first server generation, so run X with
-`-noreset`. After a server reset, the flip teardown at the next reset hit an
-EXA private-key assertion; the abort left the command ring paused, and only
-a power cycle cleared that. LeaveVT, which the server also calls when it
-aborts, now restores the front buffer and stops the ring.
+The driver holds a reference on each flipped pixmap until a later flip or an
+unflip has completed. At server reset or exit, the X server frees
+screen-specific privates *before* calling CloseScreen. Present's
+CloseScreen then destroys the last flip pixmap it still holds, and EXA's
+DestroyPixmap reads its screen-specific pixmap private as it frees the
+pixmap: ``dixGetPrivateAddr: Assertion `key->initialized' failed``. That
+came from a core dump read with the server's debug symbols. It hit after a
+server reset, and also when X was stopped while a client was flipping.
+With the driver's reference, that late destroy only drops a reference.
+
+LeaveVT, which the server also calls when it aborts, restores the front
+buffer and stops the command ring, so a crash can't leave the regulator
+fetching.
 
 `test/presenttest.c` presents two pixmaps in turn and reports whether
 Present flipped or copied. On the BM5 it gets 300 flips for 300 frames at
-59.95 Hz, twice in a row, and X then shuts down cleanly.
+59.95 Hz, twice in a row. A server reset after a flipping client, and a
+SIGTERM while a client is flipping, both end cleanly, and flipping works
+again in the next server generation.
 
 neomaster (`crates/render`, `render: page flipping with the Present
 extension`) presents through Present with two full-frame buffers. Same
@@ -267,7 +277,7 @@ pointer sweep, blending on:
 | | Frames/s | Xorg CPU |
 | --- | --- | --- |
 | nm11, `AGPRing`, copies with scanline wait | 57 | 24% |
-| nm12, `AGPRing` + `PageFlip` | 60, every frame flipped | 11% |
+| nm13, `AGPRing` + `PageFlip` | 60, every frame flipped | 11% |
 
 ## Enabling on the BM5
 
