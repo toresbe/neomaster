@@ -44,7 +44,7 @@ were used along the way and are not included.
 ## Status
 
 The full series runs on the BM5 (2026-11-28, as Debian package
-`1:0.6.0-5+nm13`; 0001-0011 were `+nm8`, 0012-0013 `+nm9`, 0014 `+nm10`, 0015-0017 `+nm11`) with the `via_agpring` module, `Option "AGPRing" "true"` and `Option "PageFlip" "true"`, with `MigrationHeuristic "always"` and `ExaTransform "true"`.
+`1:0.6.0-5+nm16`; 0001-0011 were `+nm8`, 0012-0013 `+nm9`, 0014 `+nm10`, 0015-0017 `+nm11`) with the `via_agpring` module, `Option "AGPRing" "true"` and `Option "PageFlip" "true"`, with `MigrationHeuristic "always"` and `ExaTransform "true"`.
 X runs in UMS with EXA. The log shows
 `[EXA] Offscreen pixmaps at 0x00641000-0x03800000 (50940 kB)` and
 `EXA transformed and bilinear composites enabled`. Neomaster's Render use
@@ -285,7 +285,7 @@ pointer sweep, blending on:
 | | Frames/s | Xorg CPU |
 | --- | --- | --- |
 | nm11, `AGPRing`, copies with scanline wait | 57 | 24% |
-| nm13, `AGPRing` + `PageFlip` | 60, every frame flipped | 11% |
+| nm16, `AGPRing` + `PageFlip` | 60, every frame flipped | 11% |
 
 ## Enabling on the BM5
 
