@@ -1,4 +1,8 @@
-# Let neomaster --panel open the BeoSound 5 panel (USB 0cd4:1112) without root.
+# Let neomaster open the BeoSound 5 panel (USB 0cd4:1112) and the Beolink PC2 (USB 0cd4:0101)
+# without root.
 # Install: sudo cp tools/udev/60-neomaster-panel.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
 # The user running neomaster must be in the plugdev group.
+# Remove any older rule that also matches 0cd4:0101 (e.g. libpc2's 50-pc2.rules, GROUP="users"):
+# without access to the PC2, neomaster retries forever and nothing it sends reaches Masterlink.
 SUBSYSTEM=="usb", ATTR{idVendor}=="0cd4", ATTR{idProduct}=="1112", MODE="0660", GROUP="plugdev"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0cd4", ATTR{idProduct}=="0101", MODE="0660", GROUP="plugdev"
