@@ -15,3 +15,4 @@
 0015-EXA-in-PCI-mode-wait-for-the-regulator-only-before-3.patch
 0016-EXA-command-ring-in-AGP-memory-Option-AGPRing-via_ag.patch
 0017-EXA-sleep-while-polling-the-scanline.patch
+0018-Present-page-flipping-on-IGA2-Option-PageFlip-stop-t.patch
