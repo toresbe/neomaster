@@ -490,10 +490,8 @@ impl Ui {
         let cover = e.cover.clone().unwrap_or_else(|| self.assets.cover_large.clone());
         s.image(&cover, Rect::new(55, 116, 512, 512), opacity);
         let mut header = e.source.clone();
-        for part in [e.from.as_str()] {
-            if !part.is_empty() {
-                header = format!("{header} · {part}");
-            }
+        if !e.from.is_empty() {
+            header = format!("{header} · {}", e.from);
         }
         let header = fit(&mut self.font, &header, SMALL as u16, 400.0);
         s.text(608, 340, SMALL as u16, CAPTION_GREY.with_opacity(opacity), Align::Left, header);
