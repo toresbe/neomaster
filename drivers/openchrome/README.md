@@ -43,8 +43,8 @@ were used along the way and are not included.
 
 ## Status
 
-The full series runs on the BM5 (2026-11-28, as Debian package
-`1:0.6.0-5+nm16`; 0001-0011 were `+nm8`, 0012-0013 `+nm9`, 0014 `+nm10`, 0015-0017 `+nm11`) with the `via_agpring` module, `Option "AGPRing" "true"` and `Option "PageFlip" "true"`, with `MigrationHeuristic "always"` and `ExaTransform "true"`.
+The full series runs on the BM5 (2026-12-02, as Debian package
+`1:0.6.0-5+nm17`; 0001-0011 were `+nm8`, 0012-0013 `+nm9`, 0014 `+nm10`, 0015-0017 `+nm11`, 0018 `+nm16`) with the `via_agpring` module, `Option "AGPRing" "true"` and `Option "PageFlip" "true"`, with `MigrationHeuristic "always"` and `ExaTransform "true"`.
 X runs in UMS with EXA. The log shows
 `[EXA] Offscreen pixmaps at 0x00641000-0x03800000 (50940 kB)` and
 `EXA transformed and bilinear composites enabled`. Neomaster's Render use
@@ -240,6 +240,29 @@ The engines themselves are the limit now. A 256x256 composite takes about
 0.58 ms either way, and most of what is left on the CPU is waiting for a
 frame's drawing to finish before the tear-free present.
 
+**Batched submissions (0016, nm17).** At first every EXA operation was
+committed to the ring on its own: pad to a 256-byte block, align, write the
+pause, hook it into the previous block and check whether the fetcher had
+stopped. A profile with page flipping (nm16) put most of Xorg's remaining
+time in that bookkeeping. Commands are now appended to the ring and
+committed together: when the server is about to sleep (a block handler),
+before anything waits for the engines, when 16 KB has built up, on wrap,
+and when the ring stops. During the sweep Xorg's CPU went from 13% to 9% and
+idle time from 37% to 46%, still 60 frames/s. droptest stays exact,
+solidtest 56/56, xformtest unchanged, presenttest flips 300/300, and six
+back-to-back sweeps ran without a stall.
+
+How fast the engines are (`test/opbench.c`, 1024x768 depth-24 pixmap,
+waiting for the engines by reading a pixel back): a textured composite
+(Over or Add, scaled, rotated or not, with or without a mask) costs about
+9 ns per destination pixel, a translucent solid fill about 3.7 ns, a 2D copy
+about 3.2 ns. Nearest filtering is no faster than bilinear. A 177x177 cover
+is 0.28 ms; a full-screen copy is 2.5 ms.
+A partial neomaster frame during a sweep (about 170k pixels redrawn, several
+layers) takes the server and engines about 4.3 ms from the first request
+until the flip is programmed. Per pixel the engines are the limit; drawing
+less is what makes frames cheaper.
+
 ### Page flipping (0018)
 
 Writing IGA2's display start address (3X5.62[7:1], 63, 64, A3: byte
@@ -286,6 +309,7 @@ pointer sweep, blending on:
 | --- | --- | --- |
 | nm11, `AGPRing`, copies with scanline wait | 57 | 24% |
 | nm16, `AGPRing` + `PageFlip` | 60, every frame flipped | 11% |
+| nm17, batched ring submissions + `PageFlip` | 60, every frame flipped | 9% |
 
 ## Enabling on the BM5
 

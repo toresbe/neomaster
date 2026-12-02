@@ -1,4 +1,4 @@
-From df985289a9c2514e9ef7ef3318ae4e8cbbfc0299 Mon Sep 17 00:00:00 2001
+From 668a7c8434c6adc11457c519597f70298d8764fc Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 2 Dec 2026 01:41:43 +0100
 Subject: [PATCH 18/18] Present page flipping on IGA2 (Option "PageFlip"); stop
@@ -159,10 +159,10 @@ index 5742d01..f47ed0b 100644
  void viaFinishInitAccel(ScreenPtr);
  Bool viaOrder(CARD32 val, CARD32 * shift);
 diff --git a/src/via_exa.c b/src/via_exa.c
-index 3c313ce..88548be 100644
+index c53128a..f560d43 100644
 --- a/src/via_exa.c
 +++ b/src/via_exa.c
-@@ -1648,3 +1648,338 @@ viaExitAccel(ScreenPtr pScreen)
+@@ -1694,3 +1694,338 @@ viaExitAccel(ScreenPtr pScreen)
          return;
      }
  }
