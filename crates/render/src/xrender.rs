@@ -17,7 +17,7 @@ use x11rb::protocol::render::{
     self, ConnectionExt as _, CreatePictureAux, Fixed, Glyphinfo, PictOp, PictType, Pictformat, Picture, Transform,
 };
 use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, ImageFormat, PropMode, Rectangle, Window, WindowClass,
+    AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, ImageFormat, Pixmap, PropMode, Rectangle, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -53,7 +53,12 @@ pub struct XRenderer {
     window: Window,
     width: u16,
     height: u16,
+    /// The picture being drawn into: one of `backs`.
     back_pict: Picture,
+    /// Back buffers: 0 holds the frame on screen; 1 the earlier scene of a blended frame.
+    backs: [Picture; 2],
+    /// Where a blended frame is put together before it goes to the window.
+    out_pict: Picture,
     win_pict: Picture,
     a8: Pictformat,
     argb32: Pictformat,
@@ -64,8 +69,10 @@ pub struct XRenderer {
     next_glyph: u32,
     solids: HashMap<Color, Picture>,
     pub wm_delete_window: u32,
-    /// The scene on screen, to work out what the next one changes.
-    shown: Option<Scene>,
+    /// The scene in each back buffer, to work out what the next one changes.
+    shown: [Option<Scene>; 2],
+    /// Parts of the window showing a blend of two scenes; the next frame redraws them.
+    mixed: Vec<Rectangle>,
     /// Set from another thread (on Expose) to make the next frame redraw everything.
     invalid: Arc<AtomicBool>,
     /// `NEOMASTER_RENDER_PROFILE`: time every primitive with a round trip (slow; see
@@ -73,6 +80,23 @@ pub struct XRenderer {
     profiling: bool,
     profile: Vec<(String, u32)>,
     damaged: u64,
+    /// Page flipping through the Present extension, when the server offers it (see
+    /// [`XRenderer::enable_flip`]).
+    flip: Option<Flip>,
+    win_format: Pictformat,
+    depth: u8,
+}
+
+/// Two full-frame buffers handed to the X server in turn with PresentPixmap. A driver that can
+/// flip scans them out directly, switching at vertical blank; otherwise the server copies them.
+struct Flip {
+    pixmaps: [Pixmap; 2],
+    picts: [Picture; 2],
+    /// The scene each buffer holds, and where it still shows an old blend.
+    shown: [Option<Scene>; 2],
+    mixed: [Vec<Rectangle>; 2],
+    next: usize,
+    serial: u32,
 }
 
 fn xcolor(c: Color) -> render::Color {
@@ -149,10 +173,15 @@ impl XRenderer {
             .ok_or("no picture format for the root visual")?
             .format;
 
-        let back = conn.generate_id()?;
-        conn.create_pixmap(screen.root_depth, back, window, width, height)?;
-        let back_pict = conn.generate_id()?;
-        conn.render_create_picture(back_pict, back, win_format, &CreatePictureAux::new())?;
+        let mut picts = [0; 3];
+        for p in picts.iter_mut() {
+            let pixmap = conn.generate_id()?;
+            conn.create_pixmap(screen.root_depth, pixmap, window, width, height)?;
+            *p = conn.generate_id()?;
+            conn.render_create_picture(*p, pixmap, win_format, &CreatePictureAux::new())?;
+            conn.free_pixmap(pixmap)?;
+        }
+        let [back_pict, back1, out_pict] = picts;
         let win_pict = conn.generate_id()?;
         conn.render_create_picture(win_pict, window, win_format, &CreatePictureAux::new())?;
         let glyphset = conn.generate_id()?;
@@ -165,6 +194,8 @@ impl XRenderer {
             width,
             height,
             back_pict,
+            backs: [back_pict, back1],
+            out_pict,
             win_pict,
             a8,
             argb32,
@@ -175,11 +206,15 @@ impl XRenderer {
             next_glyph: 1,
             solids: HashMap::new(),
             wm_delete_window: delete,
-            shown: None,
+            shown: [None, None],
+            mixed: Vec::new(),
             invalid: Arc::new(AtomicBool::new(false)),
             profiling: std::env::var_os("NEOMASTER_RENDER_PROFILE").is_some_and(|v| v == "1"),
             profile: Vec::new(),
             damaged: 0,
+            flip: None,
+            win_format,
+            depth: screen.root_depth,
         })
     }
 
@@ -198,11 +233,6 @@ impl XRenderer {
         Ok(())
     }
 
-    /// Pixels redrawn in the last frame.
-    pub fn damaged(&self) -> u64 {
-        self.damaged
-    }
-
     /// With `NEOMASTER_RENDER_PROFILE=1`, the last frame's time per primitive in microseconds,
     /// measured with a round trip after each one. Shows which operations the X server does
     /// slowly (on the BM5: the ones EXA falls back to software for).
@@ -218,6 +248,240 @@ impl XRenderer {
             *mark = now;
         }
         Ok(())
+    }
+
+    /// Draw `scene` into back buffer `i`, only where it differs from what that buffer holds.
+    /// Returns the rectangles redrawn.
+    fn draw_into(&mut self, i: usize, scene: &Scene, mark: &mut Instant) -> Result<Vec<Rectangle>, Error> {
+        let shown = self.shown[i].take();
+        let rects = self.draw_scene(self.backs[i], shown.as_ref(), scene, Vec::new(), mark)?;
+        self.shown[i] = Some(scene.clone());
+        Ok(rects)
+    }
+
+    /// Draw `scene` into `pict`, which holds `shown`, where the two differ and in `extra`.
+    /// Returns the rectangles redrawn.
+    fn draw_scene(
+        &mut self,
+        pict: Picture,
+        shown: Option<&Scene>,
+        scene: &Scene,
+        extra: Vec<Rectangle>,
+        mark: &mut Instant,
+    ) -> Result<Vec<Rectangle>, Error> {
+        let screen = Rect::new(0, 0, self.width as u32, self.height as u32);
+        let damage = damage::between(shown, scene, screen, |item, out| self.cover(item, out));
+        let mut rects = self.rects(&damage);
+        rects.extend(extra);
+        if rects.is_empty() {
+            return Ok(rects);
+        }
+        self.damaged += rects.iter().map(|r| r.width as u64 * r.height as u64).sum::<u64>();
+        self.back_pict = pict;
+        let hit = |b: Rect| {
+            rects.iter().any(|r| {
+                (b.x as i64) < r.x as i64 + r.width as i64
+                    && (r.x as i64) < b.x as i64 + b.w as i64
+                    && (b.y as i64) < r.y as i64 + r.height as i64
+                    && (r.y as i64) < b.y as i64 + b.h as i64
+            })
+        };
+        // Everything below draws only inside the damage.
+        self.conn.render_set_picture_clip_rectangles(self.back_pict, 0, 0, &rects)?;
+        self.conn.render_fill_rectangles(PictOp::SRC, self.back_pict, xcolor(scene.background), &rects)?;
+        self.lap(mark, || "background".into())?;
+        for item in &scene.items {
+            let b = self.bounds(item);
+            if !hit(b) {
+                continue;
+            }
+            match item {
+                Primitive::Fill { rect, color } => {
+                    let r = Rectangle { x: rect.x as i16, y: rect.y as i16, width: rect.w as u16, height: rect.h as u16 };
+                    self.conn.render_fill_rectangles(PictOp::OVER, self.back_pict, xcolor(*color), &[r])?;
+                }
+                Primitive::Text { x, y, size, color, align, text } => self.draw_text(*x, *y, *size, *color, *align, text)?,
+                Primitive::Image(d) => self.draw_image(d)?,
+            }
+            self.lap(mark, || describe(item))?;
+        }
+        Ok(rects)
+    }
+
+    fn rects(&self, damage: &Damage) -> Vec<Rectangle> {
+        let screen = Rect::new(0, 0, self.width as u32, self.height as u32);
+        match damage {
+            Damage::None => Vec::new(),
+            Damage::Full => vec![screen],
+            Damage::Rects(r) => r.clone(),
+        }
+        .iter()
+        .map(|r| Rectangle { x: r.x as i16, y: r.y as i16, width: r.w as u16, height: r.h as u16 })
+        .collect()
+    }
+
+    /// Composite `src` onto `dst` (SRC, or OVER through `mask`), clipped to `rects`.
+    fn copy_clipped(&mut self, op: PictOp, src: Picture, mask: Picture, dst: Picture, rects: &[Rectangle]) -> Result<(), Error> {
+        let Some((x0, y0, x1, y1)) = rects.iter().fold(None::<(i32, i32, i32, i32)>, |acc, r| {
+            let (rx0, ry0) = (r.x as i32, r.y as i32);
+            let (rx1, ry1) = (rx0 + r.width as i32, ry0 + r.height as i32);
+            Some(match acc {
+                None => (rx0, ry0, rx1, ry1),
+                Some((a, b, c, d)) => (a.min(rx0), b.min(ry0), c.max(rx1), d.max(ry1)),
+            })
+        }) else {
+            return Ok(());
+        };
+        self.conn.render_set_picture_clip_rectangles(dst, 0, 0, rects)?;
+        // A back buffer keeps the clip it was last drawn with, and Render applies a source's clip
+        // too: outside it the source would read as transparent.
+        let whole = Rectangle { x: 0, y: 0, width: self.width, height: self.height };
+        self.conn.render_set_picture_clip_rectangles(src, 0, 0, &[whole])?;
+        let (x, y, w, h) = (x0 as i16, y0 as i16, (x1 - x0) as u16, (y1 - y0) as u16);
+        self.conn.render_composite(op, src, mask, dst, x, y, x, y, x, y, w, h)?;
+        Ok(())
+    }
+
+    /// Put `rects` of `src` on the window.
+    fn present(&mut self, src: Picture, rects: &[Rectangle]) -> Result<(), Error> {
+        self.copy_clipped(PictOp::SRC, src, x11rb::NONE, self.win_pict, rects)
+    }
+
+    /// Show the average of two scenes: `earlier`, drawn half a refresh before, and `newer`, which
+    /// stays in the main back buffer. Where they are the same this is just `newer`; elsewhere the
+    /// two are blended 50/50, which smooths motion that is rendered faster than the panel shows.
+    pub fn render_blend(&mut self, earlier: &Scene, newer: &Scene) -> Result<(), Error> {
+        self.profile.clear();
+        let mut mark = Instant::now();
+        if self.invalid.swap(false, Ordering::Relaxed) {
+            self.shown = [None, None];
+        }
+        let screen = Rect::new(0, 0, self.width as u32, self.height as u32);
+        let mix_damage = damage::between(Some(earlier), newer, screen, |item, out| self.cover(item, out));
+        let mix = self.rects(&mix_damage);
+        if mix.is_empty() {
+            return self.render(newer);
+        }
+        self.draw_into(1, earlier, &mut mark)?;
+        let mut rects = self.draw_into(0, newer, &mut mark)?;
+        rects.extend_from_slice(&mix);
+        rects.append(&mut self.mixed);
+        // out = newer everywhere that changes, then earlier at half strength over it where the
+        // two differ (OVER with a 50% mask on opaque pixels is the average).
+        let half = self.solid(Color::rgba(0, 0, 0, 128))?;
+        self.copy_clipped(PictOp::SRC, self.backs[0], x11rb::NONE, self.out_pict, &rects)?;
+        self.copy_clipped(PictOp::OVER, self.backs[1], half, self.out_pict, &mix)?;
+        self.lap(&mut mark, || "blend".into())?;
+        self.present(self.out_pict, &rects)?;
+        self.lap(&mut mark, || "present".into())?;
+        self.damaged += mix_damage.area(screen);
+        self.mixed = mix;
+        self.conn.flush()?;
+        Ok(())
+    }
+
+    /// Use page flipping if the server has the Present extension. Completion events go to the
+    /// connection's event queue (whoever reads events forwards them, see [`XRenderer::flip_frame`]).
+    pub fn enable_flip(&mut self) -> Result<bool, Error> {
+        use x11rb::protocol::present::{ConnectionExt as _, EventMask};
+        if self.conn.extension_information(x11rb::protocol::present::X11_EXTENSION_NAME)?.is_none() {
+            return Ok(false);
+        }
+        self.conn.present_query_version(1, 2)?.reply()?;
+        let mut pixmaps = [0; 2];
+        let mut picts = [0; 2];
+        for i in 0..2 {
+            pixmaps[i] = self.conn.generate_id()?;
+            self.conn.create_pixmap(self.depth, pixmaps[i], self.window, self.width, self.height)?;
+            picts[i] = self.conn.generate_id()?;
+            self.conn.render_create_picture(picts[i], pixmaps[i], self.win_format, &CreatePictureAux::new())?;
+        }
+        let eid = self.conn.generate_id()?;
+        self.conn.present_select_input(eid, self.window, EventMask::COMPLETE_NOTIFY)?;
+        self.conn.flush()?;
+        self.flip = Some(Flip { pixmaps, picts, shown: [None, None], mixed: [Vec::new(), Vec::new()], next: 0, serial: 0 });
+        Ok(true)
+    }
+
+    pub fn flipping(&self) -> bool {
+        self.flip.is_some()
+    }
+
+    /// Draw a frame into the next flip buffer (blending in `earlier` where it differs, if given)
+    /// and hand it to the server, which shows it at the next vertical blank. Returns the serial
+    /// that the matching PresentCompleteNotify carries; don't draw the next frame before it,
+    /// since the other buffer is on screen until then.
+    pub fn flip_frame(&mut self, earlier: Option<&Scene>, newer: &Scene) -> Result<u32, Error> {
+        use x11rb::protocol::present::ConnectionExt as _;
+        self.profile.clear();
+        let mut mark = Instant::now();
+        let mut f = self.flip.take().ok_or("flipping not enabled")?;
+        if self.invalid.swap(false, Ordering::Relaxed) {
+            f.shown = [None, None];
+            self.shown = [None, None];
+        }
+        let i = f.next;
+        let shown = f.shown[i].take();
+        let extra = std::mem::take(&mut f.mixed[i]);
+        let result = (|| -> Result<(), Error> {
+            self.draw_scene(f.picts[i], shown.as_ref(), newer, extra, &mut mark)?;
+            if let Some(earlier) = earlier {
+                let screen = Rect::new(0, 0, self.width as u32, self.height as u32);
+                let mix_damage = damage::between(Some(earlier), newer, screen, |item, out| self.cover(item, out));
+                let mix = self.rects(&mix_damage);
+                if !mix.is_empty() {
+                    self.draw_into(1, earlier, &mut mark)?;
+                    let half = self.solid(Color::rgba(0, 0, 0, 128))?;
+                    self.copy_clipped(PictOp::OVER, self.backs[1], half, f.picts[i], &mix)?;
+                    self.lap(&mut mark, || "blend".into())?;
+                    f.mixed[i] = mix;
+                }
+            }
+            Ok(())
+        })();
+        f.shown[i] = Some(newer.clone());
+        if let Err(e) = result {
+            self.flip = Some(f);
+            return Err(e);
+        }
+        f.serial = f.serial.wrapping_add(1);
+        let serial = f.serial;
+        self.conn.present_pixmap(
+            self.window,
+            f.pixmaps[i],
+            serial,
+            x11rb::NONE,
+            x11rb::NONE,
+            0,
+            0,
+            x11rb::NONE,
+            x11rb::NONE,
+            x11rb::NONE,
+            0,
+            0,
+            0,
+            0,
+            &[],
+        )?;
+        self.conn.flush()?;
+        self.lap(&mut mark, || "present".into())?;
+        f.next = 1 - i;
+        self.flip = Some(f);
+        Ok(serial)
+    }
+
+    /// Pixels redrawn since the last call (both buffers, and the blend).
+    pub fn take_damaged(&mut self) -> u64 {
+        std::mem::take(&mut self.damaged)
+    }
+
+    /// Rectangles holding every pixel `item` can touch: its bounds, or strips along a rotated
+    /// image.
+    fn cover(&mut self, item: &Primitive, out: &mut Vec<Rect>) {
+        match item {
+            Primitive::Image(d) => d.cover(out),
+            _ => out.push(self.bounds(item)),
+        }
     }
 
     /// The screen area `item` can touch.
@@ -397,63 +661,15 @@ impl Renderer for XRenderer {
     type Error = Error;
 
     fn render(&mut self, scene: &Scene) -> Result<(), Error> {
-        let screen = Rect::new(0, 0, self.width as u32, self.height as u32);
-        let shown = if self.invalid.swap(false, Ordering::Relaxed) { None } else { self.shown.take() };
-        let damage = damage::between(shown.as_ref(), scene, screen, |item| self.bounds(item));
-        self.damaged = damage.area(screen);
         self.profile.clear();
-        let rects: Vec<Rectangle> = match &damage {
-            Damage::None => {
-                self.shown = Some(scene.clone());
-                return Ok(());
-            }
-            Damage::Full => vec![screen],
-            Damage::Rects(r) => r.clone(),
-        }
-        .iter()
-        .map(|r| Rectangle { x: r.x as i16, y: r.y as i16, width: r.w as u16, height: r.h as u16 })
-        .collect();
-        let hit = |b: Rect| {
-            rects.iter().any(|r| {
-                (b.x as i64) < r.x as i64 + r.width as i64
-                    && (r.x as i64) < b.x as i64 + b.w as i64
-                    && (b.y as i64) < r.y as i64 + r.height as i64
-                    && (r.y as i64) < b.y as i64 + b.h as i64
-            })
-        };
         let mut mark = Instant::now();
-        // Everything below draws only inside the damage.
-        self.conn.render_set_picture_clip_rectangles(self.back_pict, 0, 0, &rects)?;
-        self.conn.render_set_picture_clip_rectangles(self.win_pict, 0, 0, &rects)?;
-        self.conn.render_fill_rectangles(PictOp::SRC, self.back_pict, xcolor(scene.background), &rects)?;
-        self.lap(&mut mark, || "background".into())?;
-        for item in &scene.items {
-            let b = self.bounds(item);
-            if !hit(b) {
-                continue;
-            }
-            match item {
-                Primitive::Fill { rect, color } => {
-                    let r = Rectangle { x: rect.x as i16, y: rect.y as i16, width: rect.w as u16, height: rect.h as u16 };
-                    self.conn.render_fill_rectangles(PictOp::OVER, self.back_pict, xcolor(*color), &[r])?;
-                }
-                Primitive::Text { x, y, size, color, align, text } => self.draw_text(*x, *y, *size, *color, *align, text)?,
-                Primitive::Image(d) => self.draw_image(d)?,
-            }
-            self.lap(&mut mark, || describe(item))?;
+        if self.invalid.swap(false, Ordering::Relaxed) {
+            self.shown = [None, None];
         }
-        let bounds = rects.iter().fold(None::<(i16, i16, i32, i32)>, |acc, r| {
-            let (x1, y1) = (r.x as i32 + r.width as i32, r.y as i32 + r.height as i32);
-            Some(match acc {
-                None => (r.x, r.y, x1, y1),
-                Some((x0, y0, ax1, ay1)) => (x0.min(r.x), y0.min(r.y), ax1.max(x1), ay1.max(y1)),
-            })
-        });
-        let (x0, y0, x1, y1) = bounds.expect("damage is not empty");
-        let (w, h) = ((x1 - x0 as i32) as u16, (y1 - y0 as i32) as u16);
-        self.conn.render_composite(PictOp::SRC, self.back_pict, x11rb::NONE, self.win_pict, x0, y0, 0, 0, x0, y0, w, h)?;
+        let mut rects = self.draw_into(0, scene, &mut mark)?;
+        rects.append(&mut self.mixed);
+        self.present(self.backs[0], &rects)?;
         self.lap(&mut mark, || "present".into())?;
-        self.shown = Some(scene.clone());
         self.conn.flush()?;
         Ok(())
     }

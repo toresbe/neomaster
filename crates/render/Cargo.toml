@@ -14,4 +14,4 @@ xrender = ["dep:x11rb"]
 fontdue = "0.9"
 png = "0.18"
 log.workspace = true
-x11rb = { version = "0.13", default-features = false, features = ["render", "xkb"], optional = true }
+x11rb = { version = "0.13", default-features = false, features = ["render", "xkb", "present", "dri3"], optional = true }
