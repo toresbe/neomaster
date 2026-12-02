@@ -127,8 +127,13 @@ pub struct BeamGlow {
 pub const GLOW_MOVING: f32 = 0.9;
 pub const GLOW_REST: f32 = 0.6;
 const GLOW_MOVING_TIME: f32 = 0.25;
-pub const REST_DELAY: std::time::Duration = std::time::Duration::from_millis(1000);
-pub const REST_FADE: std::time::Duration = std::time::Duration::from_millis(750);
+/// The stock beam drops to its resting glow within about 0.2 s of the last pointer step (2 Dec
+/// run, shot 0428), so the fade starts as the beam settles ([`SETTLED`]) and is short.
+pub const REST_DELAY: std::time::Duration = std::time::Duration::from_millis(0);
+pub const REST_FADE: std::time::Duration = std::time::Duration::from_millis(150);
+/// The beam counts as stopped this close to the pointer's angle (under a pointer step, 0.0145
+/// rad), not only when the easing has arrived, which takes a few frames more.
+pub const SETTLED: f32 = 0.01;
 
 impl Default for BeamGlow {
     fn default() -> Self {
@@ -221,7 +226,7 @@ mod tests {
     }
 
     #[test]
-    fn the_beam_dims_after_a_second() {
+    fn the_beam_dims_as_it_stops() {
         let ms = std::time::Duration::from_millis;
         let mut g = BeamGlow::default();
         for i in 0..30 {
@@ -229,13 +234,12 @@ mod tests {
         }
         assert!(g.value > 0.85);
         g.step(false, ms(500), 0.016);
-        g.step(false, ms(1400), 0.016);
-        assert!(g.value > 0.85, "still bright within the second");
-        assert_eq!(g.next_change(ms(1416)), Some(ms(1500)));
-        g.step(false, ms(1875), 0.016);
+        assert_eq!(g.next_change(ms(516)), Some(ms(516)), "fading at once");
+        g.step(false, ms(575), 0.016);
         assert!(g.value < 0.8 && g.value > 0.6);
-        g.step(false, ms(2300), 0.016);
+        // at rest within 0.2 s, as the stock beam (shot 0428)
+        g.step(false, ms(650), 0.016);
         assert!((g.value - GLOW_REST).abs() < 1e-6);
-        assert_eq!(g.next_change(ms(2316)), None);
+        assert_eq!(g.next_change(ms(666)), None);
     }
 }
