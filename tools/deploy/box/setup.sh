@@ -64,6 +64,14 @@ fi
 
 # ------------------------------------------------------------------ panel, groups
 RULE=/etc/udev/rules.d/60-neomaster-panel.rules
+# libpc2's old rule gives the PC2 to group users, which neomaster's user isn't in: the PC2 then
+# can't be opened, and nothing reaches Masterlink. Keep it as a backup, out of udev's way.
+OLD_PC2_RULE=/etc/udev/rules.d/50-pc2.rules
+if [ -e "$OLD_PC2_RULE" ]; then
+  say "moving $OLD_PC2_RULE aside (it gives the PC2 to group users)"
+  mv "$OLD_PC2_RULE" "$OLD_PC2_RULE.disabled"
+  rm -f "$RULE" # reinstall and re-trigger below
+fi
 if ! cmp -s "$HERE/60-neomaster-panel.rules" "$RULE"; then
   say "installing $RULE"
   cp "$HERE/60-neomaster-panel.rules" "$RULE"
