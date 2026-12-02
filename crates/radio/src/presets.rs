@@ -107,12 +107,6 @@ impl Presets {
         })
     }
 
-    /// Whether any preset number starts with the digits typed so far and is longer, i.e. a
-    /// Beo4 digit entry of `prefix` could still go on (1 → 10..19).
-    pub fn has_longer(&self, prefix: u8) -> bool {
-        prefix != 0 && self.presets.iter().any(|p| p.number / 10 == prefix)
-    }
-
     /// Sort, drop numbers out of range and later duplicates. Returns what was dropped, for the
     /// log. A hand-edited file goes through this on load.
     pub fn normalise(&mut self) -> Vec<String> {
@@ -169,14 +163,6 @@ mod tests {
         assert_eq!(p.step(5, -1).unwrap().number, 1);
         assert_eq!(p.step(0, 1).unwrap().number, 1);
         assert!(Presets::default().step(1, 1).is_none());
-    }
-
-    #[test]
-    fn longer_numbers_after_a_prefix() {
-        let p = sample();
-        assert!(p.has_longer(1)); // 12
-        assert!(!p.has_longer(8));
-        assert!(!p.has_longer(0));
     }
 
     #[test]
