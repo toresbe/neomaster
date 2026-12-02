@@ -26,6 +26,9 @@ With the full series, Render composites run on the 3D engine. Background and the
 | `0012` | Draws Render solid-fill pictures (no drawable) as a constant colour, as source or mask, instead of falling back: text with a solid colour, tinted textures, images faded by a solid mask, translucent fills | Always on |
 | `0013` | Picks the 2D engine mode for solid fills by bits per pixel, not depth. Depth 24 (the screen and window-format pixmaps) matched no mode, so every fill on them was done in software | Always on |
 | `0014` | Before a copy to the screen, waits for IGA2's scanline counter to leave the destination rows, so double-buffered presents don't tear. No DRM means no vblank events; the counter is at 3X5.60/61 | On; `Option "ScanlineWait" "false"` turns it off |
+| `0015` | In PCI mode, waits for the command regulator only before 3D vertex data, not before every segment. A fire command that arrives while the previous primitive draws is ignored; state writes are safe to stream | Always on |
+| `0016` | Command ring in AGP memory: all 2D and 3D commands go through a ring the regulator fetches by itself, so the CPU no longer runs in lockstep with the engines. Needs the `via_agpring` module | Off; `Option "AGPRing" "true"` |
+| `0017` | Sleeps between scanline-counter reads during the tear-free wait | Always on |
 
 **Without 0002,** a transformed source over 400 pixels is drawn as an
 unscaled crop of the image. Patches 0001 and 0002 make neomaster render
@@ -40,7 +43,7 @@ were used along the way and are not included.
 ## Status
 
 The full series runs on the BM5 (2026-11-28, as Debian package
-`1:0.6.0-5+nm10`; 0001-0011 were `+nm8`, 0012-0013 `+nm9`) with `MigrationHeuristic "always"` and `ExaTransform "true"`.
+`1:0.6.0-5+nm11`; 0001-0011 were `+nm8`, 0012-0013 `+nm9`, 0014 `+nm10`) with the `via_agpring` module and `Option "AGPRing" "true"`, with `MigrationHeuristic "always"` and `ExaTransform "true"`.
 X runs in UMS with EXA. The log shows
 `[EXA] Offscreen pixmaps at 0x00641000-0x03800000 (50940 kB)` and
 `EXA transformed and bilinear composites enabled`. Neomaster's Render use
@@ -160,6 +163,104 @@ Same sweep, `"always"`, nm10:
 "Torn" models the blit's progress against the beam, using each copy's
 measured duration and the beam position at its start. The remaining cases
 are waits that gave up.
+
+### CPU and GPU in parallel (0015-0017, via_agpring)
+
+A profile of Xorg during a neomaster pointer sweep (nm10, blending on)
+showed about 70% of its CPU time busy-waiting for the engines:
+
+| Wait | Share of Xorg CPU |
+| --- | --- |
+| Queue drain and regulator wait before every 3D segment (0010) | 37% |
+| Both engines idle at each 2D/3D switch (0008), and before scanline waits | 17% |
+| Scanline polling (0014) | 11% |
+| 2D register writes | 5% |
+
+**Why 0010 had to wait.** A test build with switchable wait policies settled
+it. Waiting for the regulator alone is as exact as the full drain. With no
+wait, nearly every composite is lost; waiting only for the queue loses
+exactly every second one. The queue fills and the decoder flags no error. A
+fire command that reaches the engine while the previous primitive is still
+drawing is ignored. 0015 waits only before vertex data.
+
+**Command ring (0016).** The regulator can fetch command streams from AGP
+memory itself (the "AGP command" registers in the CX700 manual, used by the
+old kernel via DRM driver), stalling on a busy engine instead of the CPU.
+Without DRM nothing enables AGP or binds aperture memory. That is the job of
+the `via_agpring` module (see `via_agpring/README.md`). The ring protocol
+follows the kernel's `via_dma.c`:
+
+- pause blocks on 256-byte boundaries, hooked by rewriting the previous
+  pause address;
+- an MMIO restart when the regulator has already paused there;
+- the jump sequence on wrap;
+- small submissions padded to 256 bytes.
+
+Additions found on the box:
+
+- The regulator prefetches, so it sometimes pauses on an old pause address.
+  It is restarted towards the tail whenever it is seen paused short of it.
+- Waiting for the ring sleeps after a short spin and never gives up.
+  Writing the command registers by MMIO while the fetcher runs locks the
+  machine; a hung X server can at least be recovered over the network.
+- The ring stops with a STOP block when the screen closes.
+- `umsAccelInit` refuses to touch the engines if 0x41C bits 30:29 say a
+  killed X server left the fetcher running (0xc00e8000 paused in ring mode,
+  0x600e8000 stuck). A reboot clears it. Bit 31 alone, which a warm reboot
+  can leave behind, is harmless: X starts and the ring works.
+- A fetcher that paused before the jump at the end of the ring must be sent
+  to the jump again, never to the tail. The tail lies behind it, at the
+  start of the ring, and the fetcher would run off the end (it locked up
+  after many wraps until this was fixed). It is also left alone while the
+  read position shows the jump block, which it does for a while after
+  jumping.
+
+Developing this hard-locked the BM5 five times. The causes were pointing the
+fetcher at video memory instead of a bound aperture (twice), and an X server
+starting while a previous ring was still active (three times). The guard
+covers the second; the first can't happen with the module.
+
+Tests on the BM5 with the ring and 2D through it:
+
+- droptest exact for 1-250 back-to-back Adds, including wraps;
+- solidtest 56/56;
+- xformtest unchanged, so 2D/3D ordering holds;
+- over 100k neomaster submissions without a stall.
+
+Same pointer sweep, neomaster with blending:
+
+| | Draw median | Draw p90 | Xorg CPU | Frames/s |
+| --- | --- | --- | --- | --- |
+| nm10 (0001-0014) | 10.4 ms | 18.2 ms | 39% | 56 |
+| 0015 only (MMIO) | 9.6 ms | 16.5 ms | 36% | 56 |
+| nm11, `AGPRing` (0015-0017) | 8.1 ms | 16.4 ms | 24% | 57 |
+
+The engines themselves are the limit now. A 256x256 composite takes about
+0.58 ms either way, and most of what is left on the CPU is waiting for a
+frame's drawing to finish before the tear-free present.
+
+**Batched submissions (0016, nm17).** At first every EXA operation was
+committed to the ring on its own: pad to a 256-byte block, align, write the
+pause, hook it into the previous block and check whether the fetcher had
+stopped. A profile with page flipping (nm16) put most of Xorg's remaining
+time in that bookkeeping. Commands are now appended to the ring and
+committed together: when the server is about to sleep (a block handler),
+before anything waits for the engines, when 16 KB has built up, on wrap,
+and when the ring stops. During the sweep Xorg's CPU went from 13% to 9% and
+idle time from 37% to 46%, still 60 frames/s. droptest stays exact,
+solidtest 56/56, xformtest unchanged, presenttest flips 300/300, and six
+back-to-back sweeps ran without a stall.
+
+How fast the engines are (`test/opbench.c`, 1024x768 depth-24 pixmap,
+waiting for the engines by reading a pixel back): a textured composite
+(Over or Add, scaled, rotated or not, with or without a mask) costs about
+9 ns per destination pixel, a translucent solid fill about 3.7 ns, a 2D copy
+about 3.2 ns. Nearest filtering is no faster than bilinear. A 177x177 cover
+is 0.28 ms; a full-screen copy is 2.5 ms.
+A partial neomaster frame during a sweep (about 170k pixels redrawn, several
+layers) takes the server and engines about 4.3 ms from the first request
+until the flip is programmed. Per pixel the engines are the limit; drawing
+less is what makes frames cheaper.
 
 ## Enabling on the BM5
 
