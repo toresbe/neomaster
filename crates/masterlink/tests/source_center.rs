@@ -134,42 +134,58 @@ fn source_connect_passes_the_channel_number() {
     assert_eq!(host.started, vec![0xa1]);
 }
 
-/// Long standby from our own panel: lock round (PC2 command 24), STANDBY_1 to ALL from PC_1,
-/// then the same stopped and idle SOURCE_STATUS the BM5 sent on a received "all standby".
+/// Long standby from our own panel, as the stock BM5 did it on 2 Dec 2026 (PC2 capture, S held
+/// 3 s): LINK_INFO request to the audio master from node 02, the lock (PC2 command 24) once it
+/// answers, then STANDBY_1 to ALL from node 02 and the stopped and idle SOURCE_STATUS.
 #[test]
 fn all_standby_from_this_room() {
+    const MASTER_PRESENT: [u8; 13] = [0xc1, 0x02, 0x01, 0x0b, 0x00, 0x00, 0x00, 0x04, 0x03, 0x04, 0x0a, 0x01, 0x00];
+    const ANSWER: [u8; 13] = [0x02, 0xc1, 0x01, 0x14, 0x00, 0x00, 0x00, 0x04, 0x03, 0x04, 0x01, 0x01, 0x01];
+    const RELEASE: [u8; 10] = [0x80, 0x02, 0x01, 0x0a, 0x00, 0x00, 0x00, 0x11, 0x00, 0x01];
+    // 13:19:10.635 and .760: STATUS_INFO 7a "released", then 0x47 idle
+    const RELEASED_7A: [u8; 36] = [
+        0x83, 0xc2, 0x01, 0x14, 0x00, 0x7a, 0x00, 0x87, 0x1a, 0x04, 0x7a, 0x01, 0x00, 0x00, 0x1f, 0xbe, 0x01, 0xff, 0xff, 0xff,
+        0xff, 0x06, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x01,
+    ];
+    const IDLE_47: [u8; 41] = [
+        0x83, 0xc2, 0x01, 0x14, 0x00, 0x47, 0x00, 0x87, 0x1f, 0x04, 0x47, 0x01, 0x00, 0x00, 0x1f, 0xbe, 0x01, 0x00, 0x00, 0x00,
+        0xff, 0x00, 0x01, 0x00, 0x03, 0x01, 0x01, 0x01, 0x03, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    ];
     let mut host = mlgw_host();
     let mut sc = SourceCenter::new();
     distribute(&mut sc, &mut host, 0x7a);
+    host.sent.clear();
     sc.all_standby(&mut host, at(0.0));
+    assert_eq!(host.sent, vec![MASTER_PRESENT.to_vec()]);
+    assert_eq!(host.lock_requests, 0, "the lock waits for the audio master's answer");
+    sc.all_standby(&mut host, at(0.05)); // a second press while waiting changes nothing
+    assert_eq!(host.sent.len(), 1);
+    sc.handle(&mut host, &incoming(&ANSWER), at(0.094));
     assert_eq!(host.lock_requests, 1);
-    assert!(host.sent.is_empty(), "nothing goes out before the lock is granted");
-    sc.all_standby(&mut host, at(0.1)); // a second press while waiting changes nothing
-    assert_eq!(host.lock_requests, 1);
-    sc.bus_lock_granted(&mut host, at(0.2));
-    let captured: Vec<Bytes> =
-        LIVE_KITCHEN_AND_STANDBY.iter().filter(|r| r.out && r.t > 21.0).map(|r| r.bytes.to_vec()).collect();
-    let mut expected = vec![vec![0x80, 0xc2, 0x01, 0x0a, 0x00, 0x00, 0x00, 0x11, 0x00, 0x01]];
-    expected.extend(captured);
-    assert_eq!(host.sent, expected);
+    sc.bus_lock_granted(&mut host, at(0.218));
     assert_eq!(host.lock_releases, 1);
-    assert!(!sc.distributing());
     assert!(!host.distributing);
+    assert_eq!(host.sent[1..], [RELEASE.to_vec(), RELEASED_7A.to_vec(), IDLE_47.to_vec()]);
+    assert!(!sc.distributing());
     // a late grant does nothing
     sc.bus_lock_granted(&mut host, at(0.3));
-    assert_eq!(host.sent.len(), 3);
+    assert_eq!(host.sent.len(), 4);
 }
 
-/// Without a grant from the PC2 the all-standby still goes out after the lock timeout.
+/// Without an answer or a grant the all-standby still goes out, after both timeouts.
 #[test]
 fn all_standby_without_lock_grant() {
     let mut host = mlgw_host();
     let mut sc = SourceCenter::new();
     sc.all_standby(&mut host, at(0.0));
-    assert_eq!(sc.next_deadline(), Some(at(0.0) + SourceCenter::LOCK_TIMEOUT));
+    assert_eq!(sc.next_deadline(), Some(at(0.0) + SourceCenter::MASTER_PRESENT_TIMEOUT));
+    sc.tick(&mut host, at(0.6));
+    assert_eq!(host.lock_requests, 1);
+    assert_eq!(sc.next_deadline(), Some(at(0.6) + SourceCenter::LOCK_TIMEOUT));
     sc.tick(&mut host, at(1.0));
-    assert!(host.sent.is_empty());
-    sc.tick(&mut host, at(2.1));
-    assert_eq!(host.sent, vec![vec![0x80, 0xc2, 0x01, 0x0a, 0x00, 0x00, 0x00, 0x11, 0x00, 0x01]]);
+    assert_eq!(host.sent.len(), 1);
+    sc.tick(&mut host, at(2.7));
+    assert_eq!(host.sent[1], vec![0x80, 0x02, 0x01, 0x0a, 0x00, 0x00, 0x00, 0x11, 0x00, 0x01]);
     assert_eq!(sc.next_deadline(), None);
 }

@@ -94,6 +94,7 @@ pub fn generate() -> Library {
                 lib.tracks.push(Track {
                     sort: title.to_lowercase(),
                     title,
+                    number: Some(tracks.len() as u32),
                     artist: name.clone(),
                     album: Some(album),
                     uri: format!("fake://track/{i}"),

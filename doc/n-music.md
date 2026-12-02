@@ -20,14 +20,22 @@ one actor (`crates/neomaster/src/music.rs`); the core stays sans-IO and talks to
   panel; the renderer scales it for the others). Until the atlas is there, the cover's average
   colour stands in. When the mirror changes, every list keeps its place where its item still exists
   (`Ui::set_library`).
-- **GO** replaces MA's queue with the artist, album or track and plays it; on a track inside an
-  album it plays the album from that track. The now-playing view shows the guess at once and MA's
+- **LEFT** on an artist opens the whole album list (by artist), on that artist's albums; on an
+  album, the whole track list, on that album's tracks. Neither is filtered (stock, 2 Dec run C2);
+  RIGHT goes back.
+- **GO** replaces MA's queue with the artist, album or track and plays it; a track plays alone,
+  not its album from it (stock, MOTS off). The now-playing view shows the guess at once and MA's
   report replaces it. **ADD TO QUEUE** (long GO) appends.
 - **On the now-playing view** GO plays and pauses, LEFT plays the previous track and RIGHT the
-  next (through MA). On N.RADIO, LEFT and RIGHT step presets like the Beo4's arrows; with nothing
-  playing, GO starts N.MUSIC. A long GO there does nothing.
-- **QUEUE** lists MA's queue from the current item on (MA keeps what has played before it); GO
-  jumps there.
+  next (through MA); a long GO pauses. Paused, PAUSE takes the title's place. On N.RADIO, LEFT
+  and RIGHT step the list the station was picked from, or the favourites like the Beo4's arrows;
+  with nothing playing, GO starts N.MUSIC. On A.AUX (text only) the buttons do nothing.
+- **QUEUE** shows a PREVIOUS QUEUE row (GO on it does nothing yet), then MA's whole queue with the
+  tracks already played (up to 200 of them), on the current one; GO jumps there.
+- **Text** reads as the stock writes it: each word capitalised, an album tagged "Unknown" as
+  "Unknown Album", and "N - title" from the track-number tag in album and track lists, QUEUE and
+  now-playing (not TITLES). Title case is applied as the mirror and MA's reports come in, so link
+  rooms get it too.
 - **Now playing** follows MA's queue: title, artist / album, the 512 px cover from MA's image proxy.
   While N.MUSIC is distributed, link rooms get the track as DISPLAY_DATA / METADATA.
 
