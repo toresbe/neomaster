@@ -144,9 +144,12 @@ previous report, 0.1–0.4 s), which is what that mean settles to.
 ## The volume wheel and arc
 
 `ui::volume` follows BeoSound5.exe. For the wheel (`A18Controller_OnHwVolumeWheel` 0x4fbe3b), the counts add up. Once
-more than 3.47 have gathered and at least 100 ms have passed since the last step, their whole
-steps go out as one change, and the fraction stays. A change is at most 2 steps, and only 1 when
-the wheel had been still for a second. For the arc (`VolumeWheel` 0x42a57b), VolumeLightArc.png stays where it is,
+more than 3.47 have gathered and at least 110 ms have passed since the last step, their whole
+steps go out as one change, and the fraction stays while the wheel turns. A change is at most 2
+steps, and only 1 when the wheel had been still for a second. The 110 ms (the decompile says
+100) and dropping the fraction once the wheel has been still for 0.5 s come from the 2 Dec stock
+run (C9): as a link source the stock BM5 sends about one Beo4 VOL key per 3 counts, at most one
+every ~110 ms, and nothing after the wheel stops. A link source sends one VOL key per change. For the arc (`VolumeWheel` 0x42a57b), VolumeLightArc.png stays where it is,
 tinted with the menu arc's colour at the beam. A black mask (VolumeFadeOverlay.png) turns
 about a point by 19° + 144° × level to uncover it from the bottom. The level is 0 at volume 0, otherwise
 6.2 % + 81.6 % × volume/90, so even full volume leaves the top of the arc dark (lit to 55°
@@ -303,6 +306,7 @@ option, the naming items only as audio master, CD naming only with the B&O CD dr
 neomaster does not do (software update, recovery, Spotify accounts, client password) are listed
 and show NOT AVAILABLE.
 
-Open points: the stock commit gesture in a picker was not captured (GO keeps, RIGHT cancels here);
-DELAY's unit and range are not decoded, so it is shown but not offered; no speaker-type item
+The stock picker shows "stored | new"; GO commits and RIGHT discards (2 Dec stock run, C4).
+DELAY is offered as 0-20 in steps of 1 with no unit, 3 by default, as stock; what it delays is
+not decoded, so neomaster only stores it. No speaker-type item
 exists in the 7.04 software's menus.

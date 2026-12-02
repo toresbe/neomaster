@@ -13,6 +13,7 @@
 //! this; [`Settings::apply`] carries out a choice.
 
 use crate::names::{Slot, SourceName, AM_OPTIONS};
+use crate::roles::DELAY_RANGE;
 use crate::{PowerSaving, Settings, IR_TIMEOUT_RANGE, LANGUAGES, N_RADIO_BUFFER_RANGE};
 
 /// What the core knows about the machine, for the info sections. Each list is (label, value)
@@ -91,6 +92,7 @@ pub enum Key {
     DisableMots,
     AudioMaster,
     AmOption,
+    Delay,
     SlotName(Slot),
 }
 
@@ -299,8 +301,10 @@ fn roles_items(s: &Settings, facts: &Facts) -> Vec<Item> {
     let cur = AM_OPTIONS.iter().position(|(o, _)| *o == r.am_option).unwrap_or(0);
     v.push(Item::choice("AM OPTION", Key::AmOption, opts, cur));
     if !r.audio_master || opt0 {
-        // DELAY's unit and range are not decoded yet.
-        v.push(Item::value("DELAY", r.delay.to_string()));
+        // 0-20, no unit, as the stock picker shows it
+        let opts: Vec<String> = DELAY_RANGE.map(|n| n.to_string()).collect();
+        let cur = (r.delay.min(*DELAY_RANGE.end()) - DELAY_RANGE.start()) as usize;
+        v.push(Item::choice("DELAY", Key::Delay, opts, cur));
     }
     if r.audio_master {
         let mut slots = vec![Slot::NMusic, Slot::NRadio];
@@ -383,6 +387,11 @@ impl Settings {
                     self.roles.am_option = *o;
                 }
             }
+            Key::Delay => {
+                if let Some(n) = DELAY_RANGE.clone().nth(index) {
+                    self.roles.delay = n;
+                }
+            }
             Key::SlotName(slot) => {
                 let offered: Vec<SourceName> = self.roles.offered(slot);
                 if let Some(n) = offered.get(index) {
@@ -450,6 +459,24 @@ mod tests {
         let cd = section(SectionId::Roles, &s, &Facts { cd_drive: true, ..Facts::default() }, false);
         let Body::Items(v) = cd.body else { unreachable!() };
         assert_eq!(v.last().unwrap().label, "CD");
+    }
+
+    /// The stock picker (2 Dec 2026, C4): 0-20 in steps of 1, no unit, 3 by default.
+    #[test]
+    fn delay_is_offered_as_0_to_20() {
+        let mut s = Settings::default();
+        let delay = items(&s, SectionId::Roles, false).into_iter().find(|i| i.label == "DELAY").unwrap();
+        let ItemKind::Choice { key, options, current } = &delay.kind else { panic!("{delay:?}") };
+        assert_eq!(*key, Key::Delay);
+        assert_eq!(options.len(), 21);
+        assert_eq!((options[0].as_str(), options[20].as_str()), ("0", "20"));
+        assert_eq!(delay.value_text(), Some("3"));
+        assert_eq!(*current, 3);
+        assert!(s.apply(Key::Delay, 12));
+        assert_eq!(s.roles.delay, 12);
+        assert!(!s.apply(Key::Delay, 12));
+        s.roles.delay = 99;
+        assert_eq!(s.normalise(), ["roles.delay 99 -> 20"]);
     }
 
     #[test]

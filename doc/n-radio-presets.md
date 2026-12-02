@@ -14,8 +14,9 @@ each preset as a Music Assistant (MA) radio station on the BM5's MA player.
 | The panel | MODE > N.RADIO swaps the arc to (top first) MODE, GENRES, LANGUAGES, COUNTRIES, NAMES, FAVOURITES; GO on a numbered FAVOURITES slot (`ui::Effect::PlayPreset`) | `Core::radio_preset` (debug: `neomaster debug radio N`) |
 | The panel, long GO on a station | ADD TO menu of the numbered slots, opening on 01; the release stores the station there (`ui::Effect::SetFavourite`) and the file is saved | `Core::effects` |
 
-`radio::Tuner` turns these into a preset: a channel plays that preset; a digit plays at once
-unless a longer preset could follow (1 then 2 within 1.5 s = 12); ▲ ▼ step to the next defined
+`radio::Tuner` turns these into a preset: a channel plays that preset; Beo4 digits commit
+2.0 s after the last one, as the stock BM5 does (a single digit waits too; 1 then 2 within 2 s =
+12; each digit restarts the wait), and a number with no preset behind it is ignored; ▲ ▼ step to the next defined
 preset, wrapping. N.RADIO picked without a number resumes the last preset (saved), else the first.
 The arc follows N.RADIO started from a link room or the remote too (`Ui::show_source_zones`).
 When a room connects N.RADIO with a channel, the core starts that preset directly, not the last

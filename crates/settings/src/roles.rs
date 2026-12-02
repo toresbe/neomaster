@@ -6,6 +6,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::names::{self, Primary, Slot, SlotNames, SourceName};
 
+/// The values Roles › DELAY offers, in steps of 1 (stock picker, 2 Dec 2026).
+pub const DELAY_RANGE: std::ops::RangeInclusive<u8> = 0..=20;
+/// DELAY on the stock BM5.
+pub const DELAY_DEFAULT: u8 = 3;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Roles {
@@ -14,8 +19,9 @@ pub struct Roles {
     pub audio_master: bool,
     /// AM OPTION (0, 1, 2, 5 or 6), used while the master is on.
     pub am_option: u8,
-    /// DELAY (shown only when not audio master or AM option 0). Its unit and range are not
-    /// decoded yet, so it is stored but not offered.
+    /// DELAY (shown only when not audio master or AM option 0): 0-20, no unit shown, stock
+    /// value 3 (2 Dec 2026 stock run, C4). What it delays is not decoded yet; neomaster stores
+    /// it and does nothing with it.
     pub delay: u8,
     /// The slots' names now. While the master is off these are the forced link defaults.
     pub names: SlotNames,
@@ -31,7 +37,7 @@ impl Default for Roles {
         Roles {
             audio_master: false,
             am_option: 0,
-            delay: 0,
+            delay: DELAY_DEFAULT,
             names: SlotNames::default(),
             saved: SlotNames::default(),
             primary: Primary::NMusic,
@@ -124,6 +130,10 @@ impl Roles {
         if !names::AM_OPTIONS.iter().any(|(o, _)| *o == self.am_option) {
             fixed.push(format!("roles.am_option {} -> 0", self.am_option));
             self.am_option = 0;
+        }
+        if !DELAY_RANGE.contains(&self.delay) {
+            fixed.push(format!("roles.delay {} -> {}", self.delay, DELAY_RANGE.end()));
+            self.delay = *DELAY_RANGE.end();
         }
         let before = (self.names, self.saved);
         self.names.normalise();

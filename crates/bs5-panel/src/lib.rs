@@ -189,11 +189,15 @@ pub struct Output {
     pub led: Led,
     /// Byte 1, the IR flags. Both captured blanks ended on c0; 80 was seen only briefly.
     pub ir_flags: u8,
-    /// At most one click per this interval (one frame at 60 Hz): a fast spin must not flood the
-    /// bus (the stock UI sent about 60 clicks in 3 s).
+    /// At most one click per this interval. The stock UI never clicks faster than about 30 a
+    /// second: one per 31-47 ms through a hard flick, one per list step below that (2 Dec 2026
+    /// panel capture, C8 and C10). [`CLICK_INTERVAL`] by default.
     pub click_interval: Duration,
     last_click: Option<Time>,
 }
+
+/// The stock UI's fastest clicks, about 30 a second.
+pub const CLICK_INTERVAL: Duration = Duration::from_micros(33_333);
 
 pub const IR_AWAKE: u8 = 0xc0;
 /// Seen briefly in one capture ("40 80"); not used.
@@ -201,13 +205,7 @@ pub const IR_IDLE: u8 = 0x80;
 
 impl Default for Output {
     fn default() -> Self {
-        Output {
-            backlight: true,
-            led: Led::Off,
-            ir_flags: IR_AWAKE,
-            click_interval: Duration::from_micros(16_667),
-            last_click: None,
-        }
+        Output { backlight: true, led: Led::Off, ir_flags: IR_AWAKE, click_interval: CLICK_INTERVAL, last_click: None }
     }
 }
 
@@ -314,7 +312,8 @@ mod tests {
         assert_eq!(o.report(), [0x40, 0xc0]);
         assert_eq!(o.click(ms(0)), Some([0x41, 0xc0])); // "41 c0"
         assert_eq!(o.click(ms(5)), None); // coalesced within the frame
-        assert_eq!(o.click(ms(17)), Some([0x41, 0xc0]));
+        assert_eq!(o.click(ms(17)), None, "stock clicks at most ~30 a second");
+        assert_eq!(o.click(ms(34)), Some([0x41, 0xc0]));
         assert_eq!(o.blank(), [[0xc0, 0xc0], [0x80, 0xc0]]); // 19:50:30 capture
         assert_eq!(o.led_refresh(), [0x80, 0xc0]);
         assert_eq!(o.wake(), [[0x00, 0xc0], [0x40, 0xc0]]); // 19:52:36 capture

@@ -1418,6 +1418,12 @@ mod tests {
 
     /// Run `events` through a core in `role` with the presets above; return the N.RADIO commands.
     async fn radio_run(role: LinkRole, events: Vec<Event>) -> Vec<RadioCmd> {
+        radio_run_paced(role, events.into_iter().map(|e| (e, 20)).collect()).await
+    }
+
+    /// [`radio_run`] with each event followed by its own wait, in ms (real time: the core
+    /// keeps its own clock).
+    async fn radio_run_paced(role: LinkRole, events: Vec<(Event, u64)>) -> Vec<RadioCmd> {
         let (scene_tx, _scene_rx) = render::mailbox::channel();
         let (pc2_tx, _pc2_rx) = mpsc::unbounded_channel::<Pc2Cmd>();
         let (radio_tx, mut radio_rx) = mpsc::unbounded_channel::<RadioCmd>();
@@ -1427,9 +1433,9 @@ mod tests {
             .with_radio(radio::Tuner::new(presets()), radio_tx);
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let task = tokio::spawn(core.run(ev_rx));
-        for e in events {
+        for (e, wait) in events {
             ev_tx.send(e).unwrap();
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(wait)).await;
         }
         ev_tx.send(Event::Quit).unwrap();
         tokio::time::timeout(Duration::from_secs(10), task).await.unwrap().unwrap();
@@ -1470,24 +1476,26 @@ mod tests {
     }
 
     /// Audio master: the N.RADIO key resumes the last preset, then Beo4 digits and arrows tune.
+    /// Digits commit 2.0 s after the last one, as on the stock BM5.
     #[tokio::test]
     async fn beo4_digits_and_arrows_pick_presets() {
         let ir = |code| Event::Pc2(pc2::Event::Beo4Key { kind: 0x01, code });
         let n_radio = masterlink::SourceMap::new(LinkRole::AudioMaster).beo4_key(LocalSource::NRadio);
-        let cmds = radio_run(
+        let wait = radio::DIGIT_TIMEOUT.as_millis() as u64 + 150;
+        let cmds = radio_run_paced(
             LinkRole::AudioMaster,
             vec![
-                Event::Pc2Connected,
-                ir(n_radio),
-                ir(pc2::beo4::DIGIT_8),
-                ir(pc2::beo4::DIGIT_1),
-                ir(pc2::beo4::DIGIT_2),
-                ir(pc2::beo4::ARROW_UP),
-                Event::Debug(Inject::RadioPreset(8)),
+                (Event::Pc2Connected, 20),
+                (ir(n_radio), 20),
+                (ir(pc2::beo4::DIGIT_8), 20),
+                (ir(pc2::beo4::DIGIT_1), wait), // 81: no such preset, ignored
+                (ir(pc2::beo4::DIGIT_8), wait), // 8 alone, after the wait
+                (ir(pc2::beo4::ARROW_UP), 20),
+                (Event::Debug(Inject::RadioPreset(1)), 20),
             ],
         )
         .await;
-        assert_eq!(plays(&cmds), [12, 8, 12, 1, 8], "{cmds:?}");
+        assert_eq!(plays(&cmds), [12, 8, 12, 1], "{cmds:?}");
     }
 
     /// A preset picked on the panel selects N.RADIO at that number.
