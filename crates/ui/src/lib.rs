@@ -12,6 +12,7 @@ mod draw;
 pub mod fake;
 pub mod idle;
 pub mod library;
+pub mod motion;
 pub mod settings_menu;
 pub mod volume;
 pub mod wheel;
@@ -312,6 +313,11 @@ pub struct Ui {
     beam_glow: arc::BeamGlow,
     /// The menu wheel's part-turn (stock units, see [`wheel`]).
     menu_wheel: wheel::MenuWheel,
+    /// The wheel lab (`--wheel-lab`): LEFT and RIGHT cycle the motion models instead of
+    /// navigating, and the active one's name is drawn. Off in the normal UI.
+    lab: bool,
+    /// How the wheel moves lists: [`motion::DEFAULT`], or whichever the lab picked.
+    motion: motion::Motion,
     queue: Vec<QueueEntry>,
     now: Option<NowPlaying>,
     external: Option<External>,
@@ -374,6 +380,8 @@ impl Ui {
             beam: arc::angle(64),
             beam_glow: arc::BeamGlow::default(),
             menu_wheel: wheel::MenuWheel::default(),
+            lab: false,
+            motion: motion::Motion::new(motion::DEFAULT),
             queue: Vec::new(),
             now: None,
             external: None,
@@ -683,6 +691,9 @@ impl Ui {
                     fx.push(Effect::Click);
                 }
             }
+            Input::MenuWheel(counts) if self.list_motion() => fx.extend(self.list_wheel(counts, now)),
+            Input::Pressed(b @ (Button::Left | Button::Right)) if self.lab => fx.extend(self.lab_cycle(b == Button::Right)),
+            Input::Released(Button::Left | Button::Right) | Input::LongPress(Button::Left | Button::Right) if self.lab => {}
             Input::MenuWheel(counts) => {
                 let steps = self.wheel_steps(counts, now);
                 if steps != 0 {
@@ -1005,6 +1016,8 @@ impl Ui {
         // is still owed when the caller asks after the fade's end.
         let drawn = self.last_frame.unwrap_or(Time::ZERO);
         let moving = self.level().is_some_and(|l| (l.scroll - l.cursor as f32).abs() > 0.002)
+            || (self.list_motion() && self.motion.busy())
+            || (self.lab && self.motion.speed(now).0 > 0.0)
             || self.context.is_some_and(|c| (self.context_scroll - c as f32).abs() > 0.002)
             || self.switch.is_some()
             || self.beam != arc::angle(self.pointer);
@@ -1258,7 +1271,13 @@ impl Ui {
                 *pos = target;
             }
         };
-        if let Some(l) = self.level_mut() {
+        if self.list_motion() {
+            let mut motion = self.motion.clone();
+            if let Some(l) = self.level_mut() {
+                motion.animate(&mut l.scroll, l.cursor as f32, dt, now);
+            }
+            self.motion = motion;
+        } else if let Some(l) = self.level_mut() {
             let target = l.cursor as f32;
             ease(&mut l.scroll, target);
         }
@@ -1283,7 +1302,79 @@ impl Ui {
         }
         self.animate(now);
         self.paint(&mut s, now);
+        if self.lab {
+            self.paint_lab(&mut s, now);
+        }
         s
+    }
+
+    /// The wheel lab: LEFT and RIGHT cycle the wheel's motion models, the active one named at the
+    /// top of the screen (see [`motion`]). For trying them on the panel, not for the normal UI.
+    pub fn wheel_lab(mut self) -> Ui {
+        self.lab = true;
+        self
+    }
+
+    /// The model the wheel lab uses now.
+    pub fn motion_model(&self) -> motion::Model {
+        self.motion.model()
+    }
+
+    /// The motion model drives this list (not the context menu, which keeps the stock wheel).
+    /// STOCK is the same [`wheel::MenuWheel`] and ease, run through [`motion::Motion`].
+    fn list_motion(&self) -> bool {
+        self.context.is_none()
+    }
+
+    fn lab_cycle(&mut self, forward: bool) -> Vec<Effect> {
+        let all = motion::Model::ALL;
+        let i = all.iter().position(|m| *m == self.motion.model()).unwrap_or(0);
+        let next = if forward { (i + 1) % all.len() } else { (i + all.len() - 1) % all.len() };
+        self.motion.set_model(all[next]);
+        self.menu_wheel = wheel::MenuWheel::default();
+        log::info!("wheel lab: {}", all[next].name());
+        vec![Effect::Click]
+    }
+
+    fn list_wheel(&mut self, counts: i32, now: Time) -> Vec<Effect> {
+        let covers = self.zone().kind == ViewKind::Covers;
+        let item = if covers { wheel::COVER_UNITS } else { wheel::ROW_UNITS };
+        let Some((cursor, len)) = self.level().map(|l| (l.cursor, l.items.len())) else { return vec![] };
+        if len == 0 {
+            return vec![];
+        }
+        let pending = self.level().map_or(0.0, |l| l.cursor as f32 - l.scroll) * item as f32;
+        let steps = self.motion.turn(counts, now, pending, item, covers, len);
+        let new = (cursor as i32 + steps).clamp(0, len as i32 - 1) as usize;
+        self.motion.unspent(steps, new as i32 - cursor as i32, new == 0, new == len - 1);
+        if new == cursor {
+            return vec![];
+        }
+        if let Some(l) = self.level_mut() {
+            l.cursor = new;
+        }
+        self.last_step = now;
+        vec![Effect::Click]
+    }
+
+    fn paint_lab(&mut self, s: &mut Scene, now: Time) {
+        let m = self.motion.model();
+        let all = motion::Model::ALL;
+        let n = all.iter().position(|x| *x == m).unwrap_or(0) + 1;
+        let white = Color::rgb(255, 255, 255);
+        let grey = Color::rgb(140, 140, 140);
+        // top right, clear of the arc's labels and the list
+        let right = render::Align::Right;
+        s.fill(render::Rect::new(590, 6, 430, 100), Color::BLACK.with_opacity(0.75));
+        s.text(1000, 40, 26, white, right, format!("{}  {n}/{}", m.name(), all.len()));
+        s.text(1000, 70, 17, grey, right, m.description());
+        s.text(1000, 96, 15, grey, right, "<  >  change model");
+        // what the wheel does: to tell a slow panel from the end of the list
+        let (rate, peak, gain) = self.motion.speed(now);
+        let (row, rows) = self.level().map_or((0, 0), |l| (l.cursor + 1, l.items.len()));
+        let left = render::Align::Left;
+        s.text(24, 680, 15, grey, left, format!("{rate:.0} counts/s (peak {peak:.0})  x{gain:.1}"));
+        s.text(24, 702, 15, grey, left, format!("row {row} of {rows}"));
     }
 
     /// A cover as an image: the atlas slot, else a sleeve in the cover's average colour, else
@@ -1426,9 +1517,13 @@ mod tests {
 
     #[test]
     fn wheel_counts_become_steps_with_one_click_each() {
+        // MAGNETIC DETENTS: 7 counts a row, and the cursor (with its click) moves at half a row
         let mut ui = ui_at(76);
-        assert_eq!(ui.input(Input::MenuWheel(4), ms(1)), vec![]);
-        assert_eq!(ui.input(Input::MenuWheel(3), ms(400)), vec![Effect::Click]); // 7 counts = 1 row, slowly
+        assert_eq!(ui.input(Input::MenuWheel(3), ms(1)), vec![]);
+        assert_eq!(ui.input(Input::MenuWheel(1), ms(50)), vec![Effect::Click]);
+        assert_eq!(ui.level().unwrap().cursor, 1);
+        // a part-turn left for longer than the snap is gone: 3 more counts later do not move it
+        assert_eq!(ui.input(Input::MenuWheel(3), ms(1000)), vec![]);
         assert_eq!(ui.level().unwrap().cursor, 1);
         ui.input(Input::MenuWheel(-3 * STEP), ms(3)); // clamps at the top
         assert_eq!(ui.level().unwrap().cursor, 0);

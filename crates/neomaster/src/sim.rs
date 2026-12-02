@@ -43,6 +43,7 @@ pub fn run(
     startup: crate::Startup,
     device: Pc2Device,
     real_panel: bool,
+    wheel_lab: bool,
     debug_cfg: &crate::debug::Config,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let role = startup.role();
@@ -124,20 +125,29 @@ pub fn run(
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     // N.MUSIC: Music Assistant if configured (the library arrives from the mirror), else a
     // made-up library
-    let (music, ma_queue) = crate::music::spawn(&rt, true, &startup.settings.music_assistant, event_tx.clone());
+    // The wheel lab browses the made-up library and plays nothing.
+    let (music, ma_queue) = if wheel_lab {
+        info!("Wheel lab: LEFT / RIGHT cycle the menu wheel's motion models; made-up library, no music, no AirPlay");
+        (None, tokio::sync::watch::channel(None).1)
+    } else {
+        crate::music::spawn(&rt, true, &startup.settings.music_assistant, event_tx.clone())
+    };
     let lib = if music.is_some() { ui::Library::empty() } else { ui::fake::Library::generate() };
     let ui = ui::Ui::with_assets(lib, assets);
+    let ui = if wheel_lab { ui.wheel_lab() } else { ui };
     crate::debug::server::start(&rt, debug_cfg, event_tx.clone(), crate::debug_hello("sim", role, device))?;
     let aux_out = a_aux::loopback::Loopback::new(crate::settings_rt::loopback_config(&startup.settings.aux));
     info!("Masterlink role {role:?}, {device:?} PC2");
     let pc2 = crate::spawn_pc2(&rt, device, role, event_tx.clone());
     let link = Link::new(link::Config::from_settings(&startup.settings));
     let (tuner, radio_tx) = crate::radio_actor::spawn(&rt, &startup.settings.music_assistant, ma_queue, event_tx.clone());
-    let airplay: Box<dyn crate::core::AirPlayOut> =
-        match crate::core::start_airplay(event_tx.clone(), &startup.settings.aux.playback) {
+    let airplay: Box<dyn crate::core::AirPlayOut> = match wheel_lab {
+        true => Box::new(crate::core::NoAirPlay),
+        false => match crate::core::start_airplay(event_tx.clone(), &startup.settings.aux.playback) {
             Some(r) => Box::new(r),
             None => Box::new(crate::core::NoAirPlay),
-        };
+        },
+    };
     let panel = if real_panel {
         crate::panel_actor::Panel::Usb(crate::panel_actor::spawn(event_tx.clone())?)
     } else {
