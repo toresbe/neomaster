@@ -28,7 +28,7 @@ fn sweep(ui: &mut Ui, points: impl Iterator<Item = u8>, t0: u64) -> (usize, usiz
 
 #[test]
 fn one_click_per_zone_crossing_both_ways() {
-    let mut ui = Ui::new(Library::generate());
+    let mut ui = Ui::new(Library::generate()).browsing();
     ui.input(Input::Pointer(0), ms(0));
     let (up_clicks, up_changes) = sweep(&mut ui, 1..=127, 100);
     assert!(up_changes >= 6, "the sweep crosses every N.MUSIC zone: {up_changes}");
@@ -40,7 +40,7 @@ fn one_click_per_zone_crossing_both_ways() {
 
 #[test]
 fn no_click_inside_a_zone() {
-    let mut ui = Ui::new(Library::generate());
+    let mut ui = Ui::new(Library::generate()).browsing();
     ui.input(Input::Pointer(76), ms(0));
     let zone = ui.zone().name;
     for (i, p) in [75, 76, 77, 76, 75].into_iter().enumerate() {
