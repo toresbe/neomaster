@@ -20,6 +20,8 @@ use crate::core::Event;
 pub enum RadioCmd {
     /// Play this preset (resolve its name first if it has no URI).
     Play(Preset),
+    /// Play a station from the directory: its Music Assistant item, else its stream.
+    PlayStation(ui::StationPick),
     /// Stop the BM5's MA queue: N.RADIO is no longer the source.
     Stop,
     /// Save the preset list (the last-played number or a resolved URI changed).
@@ -106,6 +108,37 @@ pub async fn run(
                     }
                 }
             }
+            RadioCmd::PlayStation(pick) => {
+                let Some(client) = &client else {
+                    info!("N.RADIO: would play {}, but Music Assistant is not configured", pick.name);
+                    continue;
+                };
+                if !connected(client).await {
+                    warn!("N.RADIO: Music Assistant unreachable; {} not played", pick.name);
+                    continue;
+                }
+                let Some(queue) = queue_id(&fixed_queue, &mut built_in_queue).await else {
+                    warn!("N.RADIO: the BM5's Music Assistant player is not there yet; {} not played", pick.name);
+                    continue;
+                };
+                // The Radio Browser item carries MA's name and logo; the bare stream works even
+                // with MA's Radio Browser provider off.
+                let mut played = false;
+                for uri in [&pick.uri, &pick.url].into_iter().filter(|u| !u.is_empty()) {
+                    match client.play_media(&queue, &[uri.as_str()], ma_client::QueueOption::Replace).await {
+                        Ok(()) => {
+                            info!("N.RADIO: playing {} ({uri}) on {queue}", pick.name);
+                            played = true;
+                            count_click(&pick.uri);
+                            break;
+                        }
+                        Err(e) => warn!("N.RADIO: playing {} ({uri}): {e}", pick.name),
+                    }
+                }
+                if !played {
+                    warn!("N.RADIO: {} could not be played", pick.name);
+                }
+            }
             RadioCmd::Play(mut preset) => {
                 let Some(client) = &client else {
                     info!(
@@ -137,7 +170,10 @@ pub async fn run(
                     }
                 }
                 match radio::ma::play(client, &queue, &preset).await {
-                    Ok(()) => info!("N.RADIO: playing preset {} ({}) on {queue}", preset.number, preset.uri),
+                    Ok(()) => {
+                        info!("N.RADIO: playing preset {} ({}) on {queue}", preset.number, preset.uri);
+                        count_click(&preset.uri);
+                    }
                     Err(e) => warn!("N.RADIO: playing preset {} ({}): {e}", preset.number, preset.uri),
                 }
             }
@@ -153,6 +189,18 @@ async fn queue_id(fixed: &str, built_in: &mut crate::music::QueueWatch) -> Optio
     }
     let q = tokio::time::timeout(CONNECT_WAIT, built_in.wait_for(|q| q.is_some())).await.ok()?.ok()?;
     q.clone()
+}
+
+/// A Radio Browser station started: report the click, as Radio Browser asks of its clients (it
+/// ranks stations by them; once a day per station and address counts). Off the async runtime,
+/// and never in the way of playback.
+fn count_click(uri: &str) {
+    let Some(uuid) = uri.strip_prefix("radiobrowser://radio/").map(str::to_owned) else { return };
+    std::thread::spawn(move || {
+        if let Err(e) = radio::directory::fetch::count_click(&uuid) {
+            log::debug!("N.RADIO: Radio Browser click for {uuid} not counted: {e}");
+        }
+    });
 }
 
 async fn connected(client: &ma_client::Client) -> bool {
@@ -183,6 +231,59 @@ pub fn spawn(
         }
     };
     let (tx, rx) = mpsc::unbounded_channel();
+    spawn_directory(events.clone());
     rt.spawn(run(ma, path, rx, events, built_in_queue));
     (radio::Tuner::new(presets), tx)
+}
+
+/// How often the directory thread checks whether the directory is due a refresh.
+const DIRECTORY_CHECK: Duration = Duration::from_secs(6 * 3600);
+
+/// Keep the N.RADIO station directory: load the file at once if there is one, refresh it from
+/// Radio Browser when it is missing or older than a week, and send each loaded directory to the
+/// core. A plain thread at the lowest CPU priority: the refresh parses ~70 MB of JSON and must
+/// not take the C7 from the panel.
+pub fn spawn_directory(events: mpsc::UnboundedSender<Event>) {
+    use radio::directory::db;
+    let path = db::default_path();
+    let spawned = std::thread::Builder::new().name("radio-directory".into()).spawn(move || {
+        // SAFETY: setpriority on this thread's id only changes its scheduling.
+        unsafe {
+            libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 19);
+        }
+        let send = |events: &mpsc::UnboundedSender<Event>| -> bool {
+            match db::load(&path) {
+                Ok(d) if !d.is_empty() => events.send(Event::RadioDirectory(std::sync::Arc::new(d))).is_ok(),
+                Ok(_) => true,
+                Err(e) => {
+                    warn!("N.RADIO directory: reading {}: {e}", path.display());
+                    true
+                }
+            }
+        };
+        if db::age(&path).is_some() && !send(&events) {
+            return;
+        }
+        loop {
+            let due = db::age(&path).is_none_or(|a| a >= db::MAX_AGE);
+            if due {
+                info!("N.RADIO directory: reading Radio Browser into {}", path.display());
+                match db::refresh(&path) {
+                    Ok(_) => {
+                        if !send(&events) {
+                            return;
+                        }
+                    }
+                    Err(e) => warn!("N.RADIO directory: refresh failed, keeping the old one: {e}"),
+                }
+            }
+            std::thread::sleep(DIRECTORY_CHECK);
+            if events.is_closed() {
+                return;
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        warn!("N.RADIO directory: no thread: {e}");
+    }
 }

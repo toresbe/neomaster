@@ -15,7 +15,7 @@ masterlink.workspace = true
 pc2.workspace = true
 render = { workspace = true, features = ["xrender"] }
 ui.workspace = true
-radio.workspace = true
+radio = { workspace = true, features = ["directory"] }
 ma-client.workspace = true
 library.workspace = true
 player.workspace = true

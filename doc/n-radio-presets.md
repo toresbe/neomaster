@@ -11,11 +11,12 @@ each preset as a Music Assistant (MA) radio station on the BM5's MA player.
 | A room asks us (audio master) for N.RADIO at a channel | GOTO_SOURCE / LINK_CONNECT_COMMAND_1, byte 2 (`link_connect::requested_channel`) | `AudioMaster` -> `Effect::SourceChannel` |
 | Beo4 digits, ▲ ▼ in a link room | SOURCE_CONTROL `<source> <key>` | `Effect::SourceKey` |
 | Beo4 digits, ▲ ▼ at the BM5 (audio master) | the PC2's IR eye | `Link::ir_key` -> `AppEffect::SourceKey` |
-| The panel | `Core::radio_preset` (debug: `neomaster debug radio N`) | the panel's N.RADIO list is not drawn yet |
+| The panel | MODE > N.RADIO swaps the arc to NOW PLAYING, PRESETS, MODE; GO on a preset (`ui::Effect::PlayPreset`) | `Core::radio_preset` (debug: `neomaster debug radio N`) |
 
 `radio::Tuner` turns these into a preset: a channel plays that preset; a digit plays at once
 unless a longer preset could follow (1 then 2 within 1.5 s = 12); ▲ ▼ step to the next defined
 preset, wrapping. N.RADIO picked without a number resumes the last preset (saved), else the first.
+The arc follows N.RADIO started from a link room or the remote too (`Ui::show_source_zones`).
 When a room connects N.RADIO with a channel, the core starts that preset directly, not the last
 one first. A repeat request for the preset already playing (the timer's follow-up GOTO_SOURCE)
 changes nothing.
@@ -62,33 +63,84 @@ Tested on 27 Nov 2026 against MA 2.10.13 with a silent Sendspin player (`bm5_pla
 found and played Deutschlandfunk (Radio Browser), a link room's digit 1 switched to preset 1, and
 RELEASE stopped the queue.
 
-## How the stock BM5 numbered its stations
+## Importing the stock presets
 
-From `BeoNetRadio.exe` (Ghidra project `work/ghidra-radio`, annotations
-`work/ghidra-annotations/beonetradio_presets.tsv`) and the C: image's registry:
+The stock BeoSound 5 software keeps N.RADIO in SQLite, `E:\Cache\Data\nradio.db` on the BM5's
+data partition (`/dev/sda3`, label "Data"). Copied from Tore's BM5 on 28 Nov 2026 (read-only
+mount) and read:
 
-Observed:
-- N.RADIO keeps its favourites in four colour lists, CP_RED, CP_GREEN, CP_YELLOW and CP_BLUE
-  (colour 1-4), each capped by `HKCU\Software\Bang & Olufsen\BeoPlayer\N.Radio\MaxItemsInColorPlaylist`
-  (99 on this BM5). The last item played in each colour is kept in
-  `<N.RADIO data dir>\LastPlayedColoredFavItem.beo` as `CP_<colour>=<item>`.
-- Stations and favourites live in a DBISAM database: tables `RadioFiles` (with `ColorFavCode`,
-  `ColorFavDependency`), `RadioFavoriteMaster`, `RadioFavoriteDetails` (`Sequence`, `ItemType`).
-- BeoNetRadio takes Beo4 input as BeoIpc source commands: `Digit`, `ShiftDigit`, `StepUp`,
-  `StepDown`, `ControlRed/Green/Yellow/Blue`, `Track` (dispatch at 0x0422cd18).
-- On the link, the stock BM5 answered "N.RADIO 8" with Deutschlandfunk and sent its name, genre
-  ("News") and country ("Germany") in EXTENDED_SOURCE_INFORMATION.
+- `favorite_list` rows 1-4 are the colour lists RED, GREEN, YELLOW and BLUE (99 items each, all
+  empty here). Rows 5-103 are lists named `01` to `99` with room for one item each: **these are the
+  numbered presets**, the numbers Beo4 digits and link channels select.
+- `favorite_list_item` holds the stations (`entity_type` 12): name, stream URL, country, and the
+  `station.id` in the 66,000-station directory B&O's service filled in.
+- Tore's presets: 1 BBC World Service, 2 KUOW FM, 3 NRK Nyheter, 5 NRK Jazz, 6 WFMU, 7 Radio Nova,
+  8 Deutschlandfunk. Preset 8 matches the wake-up timer's channel 8 on the link.
 
-Inferred:
-- A channel number is a position in a colour list (which list the link's numbers use is not
-  decoded), so numbers run 1-99. neomaster's flat 1-99 list keeps the numbers rooms and timers
-  already use.
+`radio::stock` (feature `stock`) reads this, and the example writes the preset file:
 
-Unknown:
-- Which colour list (or the whole favourites list) Beo4 digits and SOURCE_CONNECT channels index;
-  the event handlers are assigned in code, not in the form resources, and were not traced.
-- BeoNetRadio's digit timeout.
-- The database itself: `BeoLinkMedia\AbsoluteSharePath` is `E:\BM-SHARE` (system files under
-  `\System`), on the BM5's data partition, which is not in the C: image. Reading it (DBISAM
-  `.dat` / `.idx` / `.blb`) would give the real list to migrate. Until then, presets are entered
-  by hand; preset 8 = Deutschlandfunk is confirmed from the link.
+```sh
+sudo mount -t ntfs-3g -o ro /dev/sda3 /mnt/e     # on the BM5; never read-write, Windows must boot
+cp /mnt/e/Cache/Data/nradio.db /tmp/ && sudo umount /mnt/e
+cargo run -p radio --features stock --example import_stock -- /tmp/nradio.db /etc/neomaster/radio-presets.toml
+```
+
+The stock stream URL becomes the preset's URI; Music Assistant plays a plain http(s) URL as a
+radio station (`builtin://radio/<url>`), so no name matching is involved. All seven of Tore's
+URLs resolved in MA 2.10.13. `crates/radio/radio-presets.example.toml` is that import.
+
+## What BeoNetRadio.exe showed (older N.RADIO)
+
+Before the SQLite database turned up, `BeoNetRadio.exe` (the older Delphi N.RADIO, Ghidra project
+`work/ghidra-radio`, annotations `work/ghidra-annotations/beonetradio_presets.tsv`) was read:
+the same four colour lists capped by `MaxItemsInColorPlaylist` = 99, the last item per colour in
+`LastPlayedColoredFavItem.beo`, a DBISAM database (`RadioFiles`, `RadioFavoriteMaster`,
+`RadioFavoriteDetails`), and Beo4 input as BeoIpc `Digit`, `ShiftDigit`, `StepUp`, `StepDown`
+commands. BeoSound5.exe's database labels are annotated in `work/ghidra-bs5exe`
+(`work/ghidra-annotations/bs5exe_nradio_presets.tsv`).
+
+Still unknown: the stock digit timeout, and whether the stock software lets a channel number
+reach into the colour lists.
+
+## The station directory (GENRES, COUNTRIES, LANGUAGES, NAMES)
+
+Beyond the presets, N.RADIO browses Radio Browser's directory of working stations (about
+58,000) on the panel. The stock BM5's own catalogue (66,406 stations in `nradio.db`) is a frozen
+snapshot: of 60 random streams, 45 still answered on 1 Dec 2026. Radio Browser is maintained,
+drops dead streams daily, and Music Assistant plays its stations natively.
+
+How it stays fast on the C7:
+
+- **On disk, not on the network.** `radio::directory::db` keeps the directory in SQLite at
+  `$NEOMASTER_RADIO_DIRECTORY`, else `/var/lib/neomaster/radio-directory.db` (root), else
+  `$XDG_DATA_HOME/neomaster/radio-directory.db`. No list ever waits on Radio Browser or MA.
+- **Fetched in pages, written in one go.** `radio::directory::fetch` reads
+  `/json/stations?hidebroken=true` 10,000 stations at a time (one request for everything gets a
+  502), keeps only name, stream, country, ISO languages, genre mask and popularity, and hands each
+  page to the writer before reading the next. The writer inserts everything in one transaction
+  with one prepared statement into a new file (journal and sync off) and renames it over the old
+  one; a failed refresh leaves the old directory in place.
+- **Loaded once into ready lists.** `db::load` is one sorted query; `Directory::build` makes every
+  genre, country and language list in one pass (most listened first, Radio Browser's recent
+  clicks). The UI shares it (`Arc`) and draws only the rows on screen.
+- **Polite to Radio Browser.** Following <https://api.radio-browser.info/>: servers come from a
+  DNS lookup of `all.api.radio-browser.info` (reverse names), shuffled, with the next one tried
+  on failure; HTTPS; a User-Agent naming neomaster and its repository; country names from
+  `countrycode` (the `country` field is deprecated); the full list at most once a week per box;
+  and a click reported (`/json/url/<uuid>`) when a Radio Browser station starts playing, since
+  the popularity the lists sort by is built from those clicks.
+- **Refreshed in the background.** neomaster loads the file at start-up and refreshes it when it
+  is missing or a week old, on its own thread at nice 19.
+
+Measured on the BM5 (VIA C7-D, bookworm, neomaster running): refresh 38 s, 15.5 MB file, peak
+24 MB RSS; load 1.9 s; 58,767 stations, 29 genres, 224 countries, 138 languages. Desktop:
+refresh 10.6 s, load 0.47 s. `cargo run -p radio --features directory --example directory`
+repeats the measurement.
+
+Genres are the stock N.RADIO's 29 (`nradio.db`'s `genre` table), matched from Radio Browser's
+free-form tags (`radio::directory::genres_of`); stations without a recognised tag are only under
+COUNTRIES, LANGUAGES and NAMES. GO on a station plays its `radiobrowser://radio/<uuid>` item in
+Music Assistant (needs MA's Radio Browser provider), falling back to the bare stream URL.
+
+Not done yet: storing a directory station as a numbered preset from the panel, and a fast way
+through NAMES' 58,000 rows (the wheel moves one row per step there).

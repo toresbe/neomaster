@@ -102,7 +102,11 @@ impl Ui {
     /// The MODE list follows the source names (A.MEM, RADIO, ...) and the CD drive.
     fn refresh_sources(&mut self) {
         let m = &self.settings_menu;
-        let mut v: Vec<&'static str> = m.settings.roles.source_labels(m.facts.cd_drive).into_iter().map(|(l, _)| l).collect();
+        let labels = m.settings.roles.source_labels(m.facts.cd_drive);
+        if let Some((l, _)) = labels.iter().find(|(_, slot)| *slot == settings::names::Slot::NRadio) {
+            self.radio_source = l;
+        }
+        let mut v: Vec<&'static str> = labels.into_iter().map(|(l, _)| l).collect();
         v.extend(["A.AUX", "SETTINGS"]);
         if v == self.sources {
             return;

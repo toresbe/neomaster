@@ -12,13 +12,20 @@
 //!   number.
 //! - [`ma`] (feature `ma`) resolves a preset that has only a name to an MA station and plays a
 //!   preset on a queue.
+//! - [`directory`]: the station directory (Radio Browser) the panel browses by genre, country,
+//!   language and name; fetched and stored with feature `directory`.
+//! - [`stock`] (feature `stock`) reads the stock BM5's N.RADIO database, so its presets carry
+//!   over with the same numbers.
 
+pub mod directory;
 pub mod presets;
 pub mod store;
 mod tuner;
 
 #[cfg(feature = "ma")]
 pub mod ma;
+#[cfg(feature = "stock")]
+pub mod stock;
 
 pub use presets::{Preset, Presets, MAX_NUMBER};
 pub use tuner::{Tune, Tuner, DIGIT_TIMEOUT};
