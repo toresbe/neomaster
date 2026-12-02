@@ -1,8 +1,8 @@
-From 89740fdc9f5c75cd401c7b135f9e8461a415163c Mon Sep 17 00:00:00 2001
+From df985289a9c2514e9ef7ef3318ae4e8cbbfc0299 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 2 Dec 2026 01:41:43 +0100
-Subject: [PATCH] Present page flipping on IGA2 (Option "PageFlip"); stop the
- ring in LeaveVT
+Subject: [PATCH 18/18] Present page flipping on IGA2 (Option "PageFlip"); stop
+ the ring in LeaveVT
 
 Broken: without DRM there was no page flipping: a double-buffered client's
 frame was copied to the screen pixmap (0014 kept that copy tear-free by
@@ -159,10 +159,10 @@ index 5742d01..f47ed0b 100644
  void viaFinishInitAccel(ScreenPtr);
  Bool viaOrder(CARD32 val, CARD32 * shift);
 diff --git a/src/via_exa.c b/src/via_exa.c
-index eaff5a9..635c891 100644
+index 3c313ce..88548be 100644
 --- a/src/via_exa.c
 +++ b/src/via_exa.c
-@@ -1620,3 +1620,338 @@ viaExitAccel(ScreenPtr pScreen)
+@@ -1648,3 +1648,338 @@ viaExitAccel(ScreenPtr pScreen)
          return;
      }
  }
