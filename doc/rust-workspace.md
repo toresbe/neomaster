@@ -1,6 +1,7 @@
 # neomaster 2: the Rust workspace
 
-The Rust rewrite lives next to the C++ neomaster in this repository until it replaces it. The
+neomaster 2 is written in Rust; the earlier C++ neomaster has been removed from this repository
+(it is in the git history before the cleanup, and libpc2 lives on in toresbe/libpc2). The
 design is in the architecture sketch (Neomaster panel UI: architecture sketch); this file says
 what exists and how to build it.
 

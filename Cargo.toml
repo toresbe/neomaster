@@ -1,5 +1,4 @@
-# neomaster 2: the Rust rewrite. See doc/rust-workspace.md for the layout.
-# The C++ neomaster (CMakeLists.txt, *.cpp) stays alongside until the Rust one replaces it.
+# neomaster 2. See doc/rust-workspace.md for the layout.
 [workspace]
 resolver = "2"
 members = ["crates/*", "tools/bringup"]
