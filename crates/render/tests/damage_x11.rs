@@ -179,3 +179,36 @@ fn flipped_frames_match_full_redraws() {
         assert!(worst <= 2, "step {step} (blend {blend}): flipped frame off by {worst}");
     }
 }
+
+#[test]
+#[ignore = "needs an X server (run under xvfb-run)"]
+fn merged_blend_is_close_to_the_exact_blend() {
+    let mut r = XRenderer::open_window("merge test", SCREEN_WIDTH, SCREEN_HEIGHT).unwrap();
+    let (beam, tile) = images();
+    let full = |r: &mut XRenderer, s: &Scene| {
+        r.invalidator().store(true, std::sync::atomic::Ordering::Relaxed);
+        r.render(s).unwrap();
+        r.sync().unwrap();
+        grab(r)
+    };
+    let (mut total, mut off4, mut worst) = (0usize, 0usize, 0i32);
+    for step in 1..12 {
+        let (a, b) = (scene(2 * step - 1, &beam, &tile), scene(2 * step, &beam, &tile));
+        let merged = full(&mut r, &render::blend::blend(&a, &b));
+        let (ga, gb) = (full(&mut r, &a), full(&mut r, &b));
+        for i in (0..merged.len()).filter(|i| i % 4 != 3) {
+            let want = (ga[i] as i32 + gb[i] as i32 + 1) / 2;
+            let d = (merged[i] as i32 - want).abs();
+            total += 1;
+            if d > 4 {
+                off4 += 1;
+            }
+            worst = worst.max(d);
+        }
+    }
+    let share = off4 as f64 / total as f64;
+    println!("merged blend: {:.3}% of channels more than 4 levels from the exact blend, worst {worst}", share * 100.0);
+    // The test scenes jump much further between samples than the UI does (a tile moves 13 px, the
+    // list 7 px at a time), and moved text is drawn twice at half strength (see render::blend).
+    assert!(share < 0.02, "{:.3}% of channels more than 4 levels off", share * 100.0);
+}

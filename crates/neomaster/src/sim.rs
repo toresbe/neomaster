@@ -91,14 +91,20 @@ pub fn run(
     info!("frames are {}", if flip { "page-flipped with Present (vsync)" } else { "copied to the window" });
     let render_thread = std::thread::Builder::new().name("render".into()).spawn(move || {
         // NEOMASTER_BLEND=1: when a newer scene arrives while waiting for the refresh, show the
-        // average of the two instead of only the newer one (smoother motion).
-        let blend = std::env::var_os("NEOMASTER_BLEND").is_some_and(|v| v == "1");
+        // average of the two instead of only the newer one (smoother motion), merged item by
+        // item into one scene (render::blend). NEOMASTER_BLEND=exact renders both scenes and
+        // averages the pixels (twice the drawing).
+        let blend_env = std::env::var("NEOMASTER_BLEND").unwrap_or_default();
+        let blend = blend_env == "1" || blend_env == "exact";
+        let exact = blend_env == "exact";
         // Flipping is paced by the display; then the pacer only spaces the two samples of a
         // blended frame.
         let mut pacer = if !flip {
             render::pacing::Pacer::from_env()
         } else if blend {
-            render::pacing::Pacer::new(render::pacing::PANEL_REFRESH / 2)
+            // The second sample has to leave time to draw and flip before the next vblank.
+            let gap = std::env::var("NEOMASTER_BLEND_GAP_MS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(4.0);
+            render::pacing::Pacer::new(std::time::Duration::from_secs_f64(gap / 1000.0))
         } else {
             render::pacing::Pacer::new(std::time::Duration::ZERO)
         };
@@ -112,8 +118,16 @@ pub fn run(
                 }
             }
             let start = Instant::now();
-            pacer.presented(start);
-            let earlier = earlier.filter(|_| blend);
+            if !flip {
+                pacer.presented(start);
+            }
+            let mut earlier = earlier.filter(|_| blend);
+            let blended = earlier.is_some();
+            if !exact {
+                if let Some(e) = earlier.take() {
+                    scene = render::blend::blend(&e, &scene);
+                }
+            }
             let drawn = if flip {
                 renderer.flip_frame(earlier.as_ref(), &scene).map(Some)
             } else {
@@ -141,12 +155,18 @@ pub fn run(
                 }
             }
             let done = Instant::now();
+            // When flipping, a blended frame's two samples are taken half a refresh apart after
+            // the previous frame went on screen.
+            if flip {
+                pacer.presented(done);
+            }
             crate::debug::Tap::global().emit("frame", || {
                 let mut v = json!({
                     "wait_us": (start - made).as_micros() as u64,
                     "draw_us": (submitted - start).as_micros() as u64,
                     "shown_us": (done - start).as_micros() as u64,
                     "replaced": replaced,
+                    "blended": blended,
                     "damaged_px": renderer.take_damaged(),
                 });
                 if let Some(p) = renderer.profile() {

@@ -8,6 +8,7 @@
 //! any X desktop, which is what `neomaster --sim` uses. A framebuffer blitter is the fallback if
 //! openchrome's acceleration disappoints (milestone M0 decides).
 
+pub mod blend;
 pub mod damage;
 pub mod glyphs;
 pub mod image;
