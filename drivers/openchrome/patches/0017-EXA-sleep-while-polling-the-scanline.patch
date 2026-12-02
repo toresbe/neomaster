@@ -1,0 +1,30 @@
+From 974ce26db04891301bc180e31a27e1264eebc0aa Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 2 Dec 2026 00:30:16 +0100
+Subject: [PATCH 17/18] EXA: sleep while polling the scanline
+
+Polling the scanline counter as fast as possible during the tear-free
+wait took about 13% of the X server's CPU on the BM5. Sleep 20 us
+(about one line) between reads until the beam is within 8 lines of
+leaving the destination rows; usleep overshoots by about 60 us on the
+C7, about three lines, well inside the margin.
+---
+ src/via_exa_h2.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/via_exa_h2.c b/src/via_exa_h2.c
+index 7249620..fb16ada 100644
+--- a/src/via_exa_h2.c
++++ b/src/via_exa_h2.c
+@@ -334,6 +334,8 @@ viaWaitScanlineOutside(ScrnInfoPtr pScrn, int y1, int y2)
+         left = bottom - line;
+         if (left > 200)
+             usleep((left - 150) * lineUs);
++        else if (left > 8)
++            usleep(20);     /* about a line; spin only for the last few */
+     }
+     (void)vtotal;
+ }
+-- 
+2.53.0
+

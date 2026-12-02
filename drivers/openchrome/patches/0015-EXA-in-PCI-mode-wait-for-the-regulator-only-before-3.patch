@@ -1,0 +1,67 @@
+From 2bca66ec1d768859daff96a0e13ee977240d73f9 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 2 Dec 2026 00:28:56 +0100
+Subject: [PATCH 15/17] EXA: in PCI mode, wait for the regulator only before 3D
+ vertex data
+
+Broken: 0010 drained the command queue and waited for the command
+regulator before every 3D command segment, so the CPU ran in lockstep
+with the 3D engine: on the BM5 the waits took about half of the X
+server's CPU time while neomaster drew.
+
+Found: with a test build that switched the wait policy at start-up,
+waiting for the regulator alone is as exact as the full drain (the queue
+drain adds nothing), no wait drops nearly all composites and waiting for
+the queue only drops exactly every second one. The command queue fills
+and no decoder error is flagged: a fire command that arrives while the
+previous primitive is still drawing is ignored. State writes are safe.
+
+Fix: wait for the regulator only before a vertex data segment (the one
+that ends in the fire). Exact on droptest (1-250 back-to-back Adds),
+solidtest (56/56) and xformtest (unchanged). neomaster with blending:
+draw 10.4 -> 9.6 ms, Xorg CPU 39% -> 36%.
+---
+ src/via_exa.c | 14 +++++++-------
+ 1 file changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/src/via_exa.c b/src/via_exa.c
+index 98de213..08019dd 100644
+--- a/src/via_exa.c
++++ b/src/via_exa.c
+@@ -75,18 +75,17 @@ enum { VIA_ENG_NONE, VIA_ENG_2D, VIA_ENG_3D };
+ static int viaLastEngine = VIA_ENG_NONE;
+ 
+ /*
+- * Wait until the virtual queue has drained and the command regulator is
+- * idle. 3D commands written to TRANSPACE while it is still busy are lost:
+- * without this, only about one in fifty back-to-back composites was drawn.
++ * Wait until the command regulator is idle. A 3D fire command that reaches
++ * the engine while the previous primitive is still being drawn is ignored,
++ * so the vertex data (which ends in the fire) must wait. State writes don't:
++ * they can be streamed while the engine draws.
+  */
+ static void
+-via3DWaitQueue(ScrnInfoPtr pScrn)
++via3DWaitRegulator(ScrnInfoPtr pScrn)
+ {
+     VIAPtr pVia = VIAPTR(pScrn);
+     unsigned loop = 0;
+ 
+-    while (!(VIAGETREG(VIA_REG_STATUS) & VIA_VR_QUEUE_EMPTY) &&
+-           (loop++ < MAXLOOP)) ;
+     while ((VIAGETREG(VIA_REG_STATUS) & VIA_CMD_RGTR_BUSY) &&
+            (loop++ < MAXLOOP)) ;
+ }
+@@ -116,7 +115,8 @@ viaFlushPCI(ViaCommandBuffer *cb)
+             if (++bp == endp)
+                 return;
+             viaSwitchEngine(cb->pScrn, VIA_ENG_3D);
+-            via3DWaitQueue(cb->pScrn);
++            if (((*bp & HC_ParaType_MASK) >> HC_ParaType_SHIFT) == HC_ParaType_CmdVdata)
++                via3DWaitRegulator(cb->pScrn);
+             VIASETREG(VIA_REG_TRANSET, transSetting = *bp++);
+             while (bp < endp) {
+                 if ((transSetting != HC_ParaType_CmdVdata)
+-- 
+2.53.0
+

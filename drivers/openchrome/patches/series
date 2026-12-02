@@ -11,3 +11,8 @@
 0011-EXA-no-bilinear-filtering-of-transformed-repeating-p.patch
 0012-EXA-draw-solid-fill-pictures-as-a-constant-colour.patch
 0013-EXA-choose-the-2D-engine-mode-for-solid-fills-by-bit.patch
+0014-EXA-wait-for-the-scanline-before-copies-to-the-scree.patch
+0015-EXA-in-PCI-mode-wait-for-the-regulator-only-before-3.patch
+0016-EXA-command-ring-in-AGP-memory-Option-AGPRing-via_ag.patch
+0017-EXA-sleep-while-polling-the-scanline.patch
+0018-Present-page-flipping-on-IGA2-Option-PageFlip-stop-t.patch
