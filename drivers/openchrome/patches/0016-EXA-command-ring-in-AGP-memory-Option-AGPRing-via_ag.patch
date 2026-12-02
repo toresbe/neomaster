@@ -1,4 +1,4 @@
-From ffde3bcc7642ef4b5552ae35eab9bddffcaab6d7 Mon Sep 17 00:00:00 2001
+From c10271af1bdebc228e73556d3e261b17932cd2fc Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 2 Dec 2026 00:30:06 +0100
 Subject: [PATCH 16/18] EXA: command ring in AGP memory (Option "AGPRing",
@@ -37,11 +37,11 @@ wraps, solidtest 56/56, xformtest unchanged (2D/3D ordering holds), over
 100k neomaster submissions without a stall. neomaster with blending:
 draw 10.4 -> 7.9 ms median, Xorg CPU 39% -> 22%, 57 fps.
 ---
- src/via_driver.c |   9 ++
+ src/via_driver.c |   9 +
  src/via_driver.h |   3 +
- src/via_exa.c    | 392 +++++++++++++++++++++++++++++++++++++++++++++++
- src/via_ums.c    |  18 +++
- 4 files changed, 422 insertions(+)
+ src/via_exa.c    | 438 +++++++++++++++++++++++++++++++++++++++++++++++
+ src/via_ums.c    |  18 ++
+ 4 files changed, 468 insertions(+)
 
 diff --git a/src/via_driver.c b/src/via_driver.c
 index d8022a0..a6ef4d1 100644
@@ -106,7 +106,7 @@ index d54582b..5742d01 100644
  void viaFinishInitAccel(ScreenPtr);
  Bool viaOrder(CARD32 val, CARD32 * shift);
 diff --git a/src/via_exa.c b/src/via_exa.c
-index 08019dd..3c313ce 100644
+index 08019dd..c53128a 100644
 --- a/src/via_exa.c
 +++ b/src/via_exa.c
 @@ -38,6 +38,8 @@
@@ -118,7 +118,7 @@ index 08019dd..3c313ce 100644
  
  #include "xf86fbman.h"
  #include "via_driver.h"
-@@ -99,10 +101,397 @@ viaSwitchEngine(ScrnInfoPtr pScrn, int engine)
+@@ -99,10 +101,443 @@ viaSwitchEngine(ScrnInfoPtr pScrn, int engine)
      }
  }
  
@@ -152,6 +152,7 @@ index 08019dd..3c313ce 100644
 +    CARD32 tailHi, tailLo;      /* pause command of the current tail */
 +    CARD32 jumpAt;              /* read position (+diff) while on the last jump block */
 +    CARD32 jumpHi, jumpLo;      /* the last jump command */
++    CARD32 committed;           /* ring.low at the last commit */
 +    unsigned submits, restarts, pciFires, rescues;
 +} ring = { 0 };
 +
@@ -205,6 +206,7 @@ index 08019dd..3c313ce 100644
 +
 +    ring.low = 0;
 +    ring.lastPause = ringAlignCmd(HC_HAGPBpID_PAUSE, &phi, &plo);
++    ring.committed = ring.low;
 +    mem_barrier();
 +    (void)*ring.lastPause;
 +    startLo = (HC_SubA_HAGPBstL << 24) | (ring.bus & 0xFFFFFF);
@@ -264,6 +266,8 @@ index 08019dd..3c313ce 100644
 +    while (count-- && ringPaused(pVia) && VIAGETREG(RING_READER) == reader) ;
 +}
 +
++static void ringCommit(ScrnInfoPtr pScrn);
++
 +static void
 +ringIdle(ScrnInfoPtr pScrn)
 +{
@@ -273,6 +277,7 @@ index 08019dd..3c313ce 100644
 +
 +    if (ring.state != 1)
 +        return;
++    ringCommit(pScrn);
 +    want = ringBusOf(ring.lastPause) + 4 - ring.diff;
 +    for (;;) {
 +        if (ringPaused(pVia)) {
@@ -392,23 +397,20 @@ index 08019dd..3c313ce 100644
 +    ring.restarts++;
 +}
 +
++/*
++ * Make everything appended so far fetchable: pad a small batch to 256 bytes (the kernel
++ * driver: "Small submissions somehow stalls the CPU"), end it with a pause block and hook
++ * that onto the previous one.
++ */
 +static void
-+ringSubmit(ScrnInfoPtr pScrn, const CARD32 *words, unsigned n)
++ringCommit(ScrnInfoPtr pScrn)
 +{
-+    CARD32 phi, plo, bytes = n * 4 + 0x110 + 2 * RING_ALIGN;
-+    unsigned i;
++    CARD32 phi, plo, n = ring.low - ring.committed;
 +
-+    if (ring.low + bytes + 4 * RING_ALIGN > RING_SIZE)
-+        ringJump(pScrn);
-+    ringWaitSpace(pScrn, bytes);
-+    for (i = 0; i < n; i++)
-+        ringOut(words[i]);
-+    if (ring.low & 4)
-+        ringOut(HC_DUMMY);
-+    /* The kernel driver pads small submissions to 256 bytes: "Small submissions somehow
-+     * stalls the CPU". */
-+    if (n * 4 < 0x100) {
-+        unsigned qw = (0x100 - n * 4) >> 3;
++    if (ring.state != 1 || !n)
++        return;
++    if (n < 0x100) {
++        unsigned qw = (0x100 - n) >> 3;
 +
 +        ringOut(HALCYON_HEADER2);
 +        ringOut(HC_ParaType_NotTex << 16);
@@ -419,7 +421,47 @@ index 08019dd..3c313ce 100644
 +    }
 +    ringAlignCmd(HC_HAGPBpID_PAUSE, &phi, &plo);
 +    ringHook(pScrn, phi, plo);
++    ring.committed = ring.low;
 +    ring.submits++;
++}
++
++/* Commit when this much is waiting, so the engines don't starve during a long batch. */
++#define RING_BATCH (16 * 1024)
++
++/*
++ * Append a command buffer to the ring. It is committed (made fetchable) when the server is
++ * about to sleep, before anything waits for the engines, or when RING_BATCH has built up:
++ * committing every EXA operation on its own cost more CPU than drawing it.
++ */
++static void
++ringSubmit(ScrnInfoPtr pScrn, const CARD32 *words, unsigned n)
++{
++    CARD32 bytes = n * 4 + 0x110 + 2 * RING_ALIGN;
++    unsigned i;
++
++    if (ring.low + bytes + 4 * RING_ALIGN > RING_SIZE) {
++        ringCommit(pScrn);
++        ringJump(pScrn);
++        ring.committed = ring.low;
++    }
++    ringWaitSpace(pScrn, bytes);
++    for (i = 0; i < n; i++)
++        ringOut(words[i]);
++    if (ring.low & 4)
++        ringOut(HC_DUMMY);
++    if (ring.low - ring.committed >= RING_BATCH)
++        ringCommit(pScrn);
++}
++
++static void
++viaRingBlockHandler(void *data, void *timeout)
++{
++    ringCommit(data);
++}
++
++static void
++viaRingWakeupHandler(void *data, int result)
++{
 +}
 +
 +/* Stop the fetcher at the end of what was submitted (the kernel driver's via_cmdbuf_reset). */
@@ -429,6 +471,8 @@ index 08019dd..3c313ce 100644
 +    VIAPtr pVia = VIAPTR(pScrn);
 +    CARD32 phi, plo;
 +    unsigned count = 10000000;
++
++    ringCommit(pScrn);
 +
 +    if (ring.low + 4 * RING_ALIGN > RING_SIZE)
 +        ringJump(pScrn);
@@ -451,6 +495,7 @@ index 08019dd..3c313ce 100644
 +    ringStop(pScrn);
 +    ErrorF("VIA command ring stopped after %u submits, %u wraps, %u restarts, %u rescues (reader 0x%08x, 41c 0x%08x)\n",
 +           ring.submits, ring.restarts, ring.pciFires, ring.rescues, (unsigned)VIAGETREG(RING_READER), (unsigned)VIAGETREG(0x41c));
++    RemoveBlockAndWakeupHandlers(viaRingBlockHandler, viaRingWakeupHandler, pScrn);
 +    munmap((void *)ring.virt, RING_SIZE);
 +    ring.state = 0;
 +}
@@ -494,6 +539,7 @@ index 08019dd..3c313ce 100644
 +        return;
 +    }
 +    ring.state = 1;
++    RegisterBlockAndWakeupHandlers(viaRingBlockHandler, viaRingWakeupHandler, pScrn);
 +    xf86DrvMsg(pScrn->scrnIndex, X_INFO, "AGPRing: command ring at AGP bus address 0x%08x.\n",
 +               (unsigned)ring.bus);
 +}
@@ -516,7 +562,7 @@ index 08019dd..3c313ce 100644
      CARD32 transSetting;
      CARD32 *endp = bp + cb->pos;
      unsigned loop = 0;
-@@ -661,6 +1050,8 @@ viaAccelSync(ScrnInfoPtr pScrn)
+@@ -661,6 +1096,8 @@ viaAccelSync(ScrnInfoPtr pScrn)
      VIAPtr pVia = VIAPTR(pScrn);
      int loop = 0;
  
@@ -525,7 +571,7 @@ index 08019dd..3c313ce 100644
      mem_barrier();
  
      switch (pVia->Chipset) {
-@@ -1214,6 +1605,7 @@ viaExitAccel(ScreenPtr pScreen)
+@@ -1214,6 +1651,7 @@ viaExitAccel(ScreenPtr pScreen)
      VIAPtr pVia = VIAPTR(pScrn);
  
      viaAccelSync(pScrn);

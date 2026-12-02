@@ -239,6 +239,29 @@ The engines themselves are the limit now. A 256x256 composite takes about
 0.58 ms either way, and most of what is left on the CPU is waiting for a
 frame's drawing to finish before the tear-free present.
 
+**Batched submissions (0016, nm17).** At first every EXA operation was
+committed to the ring on its own: pad to a 256-byte block, align, write the
+pause, hook it into the previous block and check whether the fetcher had
+stopped. A profile with page flipping (nm16) put most of Xorg's remaining
+time in that bookkeeping. Commands are now appended to the ring and
+committed together: when the server is about to sleep (a block handler),
+before anything waits for the engines, when 16 KB has built up, on wrap,
+and when the ring stops. During the sweep Xorg's CPU went from 13% to 9% and
+idle time from 37% to 46%, still 60 frames/s. droptest stays exact,
+solidtest 56/56, xformtest unchanged, presenttest flips 300/300, and six
+back-to-back sweeps ran without a stall.
+
+How fast the engines are (`test/opbench.c`, 1024x768 depth-24 pixmap,
+waiting for the engines by reading a pixel back): a textured composite
+(Over or Add, scaled, rotated or not, with or without a mask) costs about
+9 ns per destination pixel, a translucent solid fill about 3.7 ns, a 2D copy
+about 3.2 ns. Nearest filtering is no faster than bilinear. A 177x177 cover
+is 0.28 ms; a full-screen copy is 2.5 ms.
+A partial neomaster frame during a sweep (about 170k pixels redrawn, several
+layers) takes the server and engines about 4.3 ms from the first request
+until the flip is programmed. Per pixel the engines are the limit; drawing
+less is what makes frames cheaper.
+
 ## Enabling on the BM5
 
 Add both options to the Device section that X already uses. On the BM5
