@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bs5_panel::{Report, BUTTON_GO, BUTTON_LEFT, BUTTON_RIGHT, COUNTS_PER_STEP, POINTER_MAX};
 use log::{info, warn};
@@ -79,7 +79,7 @@ pub fn run(
     // Page flipping (NEOMASTER_FLIP, on unless 0): frames go to the server with PresentPixmap
     // and are shown at vertical blank, scanned out directly where the driver can flip.
     // PresentCompleteNotify arrives on the input thread's event loop and comes back here.
-    let (complete_tx, complete_rx) = std_mpsc::channel::<u32>();
+    let (complete_tx, complete_rx) = std_mpsc::channel::<Shown>();
     let flip = std::env::var_os("NEOMASTER_FLIP").is_none_or(|v| v != "0")
         && match renderer.enable_flip() {
             Ok(on) => on,
@@ -99,18 +99,39 @@ pub fn run(
         let exact = blend_env == "exact";
         // Flipping is paced by the display; then the pacer only spaces the two samples of a
         // blended frame.
+        // Flipped frames start as late as they can before the vblank that shows them
+        // (render::pacing::Deadline; NEOMASTER_DEADLINE=0 starts them as soon as the previous
+        // frame is on screen). A blended frame's first sample is then taken half a refresh
+        // before its second (NEOMASTER_BLEND_GAP_MS).
+        let late = flip && std::env::var_os("NEOMASTER_DEADLINE").is_none_or(|v| v != "0");
+        let mut deadline = render::pacing::Deadline::new();
+        let gap_ms = std::env::var("NEOMASTER_BLEND_GAP_MS").ok().and_then(|v| v.parse::<f64>().ok());
+        let late_gap = gap_ms.map(|g| Duration::from_secs_f64(g / 1000.0)).unwrap_or(render::pacing::PANEL_REFRESH / 2);
         let mut pacer = if !flip {
             render::pacing::Pacer::from_env()
         } else if blend {
             // The second sample has to leave time to draw and flip before the next vblank.
-            let gap = std::env::var("NEOMASTER_BLEND_GAP_MS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(4.0);
-            render::pacing::Pacer::new(std::time::Duration::from_secs_f64(gap / 1000.0))
+            render::pacing::Pacer::new(Duration::from_secs_f64(gap_ms.unwrap_or(4.0) / 1000.0))
         } else {
-            render::pacing::Pacer::new(std::time::Duration::ZERO)
+            render::pacing::Pacer::new(Duration::ZERO)
         };
         while let Some(((mut made, mut scene), mut replaced)) = scene_rx.recv() {
             let mut earlier = None;
-            if let Some(due) = pacer.due(Instant::now()) {
+            let planned = if late { deadline.plan(Instant::now()) } else { None };
+            if let Some(start) = planned {
+                if blend {
+                    // The first sample: the newest scene half a refresh before the second.
+                    sleep_until(start.checked_sub(late_gap).unwrap_or(start));
+                    if let Some(((m, s), r)) = scene_rx.try_recv() {
+                        (made, scene, replaced) = (m, s, replaced + r + 1);
+                    }
+                }
+                sleep_until(start);
+                if let Some(((m, s), r)) = scene_rx.try_recv() {
+                    earlier = Some(std::mem::replace(&mut scene, s));
+                    (made, replaced) = (m, replaced + r + 1);
+                }
+            } else if let Some(due) = pacer.due(Instant::now()).filter(|_| !late) {
                 std::thread::sleep(due.saturating_duration_since(Instant::now()));
                 if let Some(((m, s), r)) = scene_rx.try_recv() {
                     earlier = Some(std::mem::replace(&mut scene, s));
@@ -146,10 +167,26 @@ pub fn run(
                 }
             };
             let submitted = Instant::now();
+            // How long the server took to draw the frame and program the flip: what a planned
+            // frame needs before its vblank.
+            let mut xdone = None;
+            if late && serial.is_some() {
+                if let Err(e) = renderer.sync() {
+                    log::error!("render: {e}");
+                    return;
+                }
+                let t = Instant::now();
+                deadline.drawn(t - start);
+                xdone = Some(t);
+            }
             // The other flip buffer is on screen until this frame is: wait for the flip.
+            let mut missed = None;
             if let Some(serial) = serial {
-                while let Ok(done) = complete_rx.recv_timeout(std::time::Duration::from_millis(100)) {
-                    if done.wrapping_sub(serial) as i32 >= 0 {
+                while let Ok(done) = complete_rx.recv_timeout(Duration::from_millis(100)) {
+                    if done.serial.wrapping_sub(serial) as i32 >= 0 {
+                        if let Some(at) = done.at {
+                            missed = deadline.shown(done.msc, at);
+                        }
                         break;
                     }
                 }
@@ -169,6 +206,16 @@ pub fn run(
                     "blended": blended,
                     "damaged_px": renderer.take_damaged(),
                 });
+                if late {
+                    v["planned"] = json!(planned.is_some());
+                    v["budget_us"] = json!(deadline.budget().as_micros() as u64);
+                    if let Some(t) = xdone {
+                        v["xdone_us"] = json!((t - start).as_micros() as u64);
+                    }
+                    if let Some(m) = missed {
+                        v["missed"] = json!(m);
+                    }
+                }
                 if let Some(p) = renderer.profile() {
                     v["profile"] = json!(p);
                 }
@@ -301,7 +348,7 @@ fn input_loop(
     tx: &mpsc::UnboundedSender<Event>,
     mut panel: SimPanel,
     invalidate: &AtomicBool,
-    complete: &std_mpsc::Sender<u32>,
+    complete: &std_mpsc::Sender<Shown>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let keymap = Keymap::load(conn)?;
     let zones = ui::n_music_zones();
@@ -367,11 +414,38 @@ fn input_loop(
                 if c.serial == 1 {
                     info!("first frame presented by {:?} (Flip means page flipping works)", c.mode);
                 }
-                let _ = complete.send(c.serial);
+                let _ = complete.send(Shown { serial: c.serial, msc: c.msc, at: vblank_instant(c.ust) });
             }
             XEvent::ClientMessage(m) if m.data.as_data32()[0] == wm_delete => return Ok(()),
             XEvent::Error(e) => warn!("X11 error: {e:?}"),
             _ => {}
         }
     }
+}
+
+/// A PresentCompleteNotify: the request's serial, and the vblank (msc, and when) it went on
+/// screen at.
+struct Shown {
+    serial: u32,
+    msc: u64,
+    at: Option<Instant>,
+}
+
+/// `ust` (microseconds of CLOCK_MONOTONIC, the X server's clock) as an Instant; `None` if the
+/// server gave none.
+fn vblank_instant(ust: u64) -> Option<Instant> {
+    if ust == 0 {
+        return None;
+    }
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: clock_gettime only writes the timespec it is given.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+        return None;
+    }
+    let now_us = ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1_000;
+    Instant::now().checked_sub(Duration::from_micros(now_us.checked_sub(ust)?))
+}
+
+fn sleep_until(t: Instant) {
+    std::thread::sleep(t.saturating_duration_since(Instant::now()));
 }
