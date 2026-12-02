@@ -2,7 +2,7 @@
 //! so it is ignored by default; run it under Xvfb:
 //!
 //! ```sh
-//! xvfb-run -s "-screen 0 1024x768x24" cargo test -p render --test damage_x11 -- --ignored
+//! xvfb-run -s "-screen 0 1024x768x24" cargo test -p render --test damage_x11 -- --ignored --test-threads=1
 //! ```
 
 #![cfg(feature = "xrender")]
@@ -61,12 +61,14 @@ fn damage_redraw_matches_full_redraw() {
     let mut partial_frames = 0;
     for step in 0..30 {
         let s = scene(step, &beam, &tile);
+        r.take_damaged();
         r.render(&s).unwrap();
         r.sync().unwrap();
+        let damaged = r.take_damaged();
         if step == 0 {
             continue;
         }
-        if r.damaged() < SCREEN_WIDTH as u64 * SCREEN_HEIGHT as u64 {
+        if damaged < SCREEN_WIDTH as u64 * SCREEN_HEIGHT as u64 {
             partial_frames += 1;
         }
         let partial = grab(&r);
@@ -75,7 +77,138 @@ fn damage_redraw_matches_full_redraw() {
         r.sync().unwrap();
         let full = grab(&r);
         let differ = partial.chunks(4).zip(full.chunks(4)).filter(|(a, b)| a[..3] != b[..3]).count();
-        assert_eq!(differ, 0, "step {step}: {differ} pixels differ from a full redraw (last damage {} px)", r.damaged());
+        assert_eq!(differ, 0, "step {step}: {differ} pixels differ from a full redraw (last damage {} px)", damaged);
     }
     assert!(partial_frames > 20, "only {partial_frames} frames were partial");
+}
+
+fn images() -> (std::sync::Arc<Image>, std::sync::Arc<Image>) {
+    let beam = Image::from_fn(601, 101, |x, y| {
+        let a = ((1.0 - (y - 0.5).abs() * 2.0) * (1.0 - x)).clamp(0.0, 1.0);
+        [255, 255, 255, (a * 255.0) as u8]
+    });
+    let tile = Image::from_fn(64, 64, |x, y| [(x * 255.0) as u8, (y * 255.0) as u8, 128, 255]);
+    (beam, tile)
+}
+
+#[test]
+#[ignore = "needs an X server (run under xvfb-run)"]
+fn blend_is_the_average_and_the_next_frame_clears_it() {
+    let mut r = XRenderer::open_window("blend test", SCREEN_WIDTH, SCREEN_HEIGHT).unwrap();
+    let (beam, tile) = images();
+    let full = |r: &mut XRenderer, s: &Scene| {
+        r.invalidator().store(true, std::sync::atomic::Ordering::Relaxed);
+        r.render(s).unwrap();
+        r.sync().unwrap();
+        grab(r)
+    };
+    for step in 1..12 {
+        let (a, b) = (scene(2 * step - 1, &beam, &tile), scene(2 * step, &beam, &tile));
+        r.render_blend(&a, &b).unwrap();
+        r.sync().unwrap();
+        let blended = grab(&r);
+        let (ga, gb) = (full(&mut r, &a), full(&mut r, &b));
+        let mut worst = 0;
+        for i in (0..blended.len()).filter(|i| i % 4 != 3) {
+            let want = (ga[i] as i32 * 128 + gb[i] as i32 * 127 + 127) / 255;
+            worst = worst.max((blended[i] as i32 - want).abs());
+        }
+        assert!(worst <= 2, "step {step}: blend off by {worst} from the average of the two scenes");
+        // A plain frame of the newer scene alone (nothing to redraw in the back buffer) still
+        // takes the blend off the window.
+        r.render_blend(&a, &b).unwrap();
+        r.render(&b).unwrap();
+        r.sync().unwrap();
+        let unmixed = grab(&r);
+        assert_eq!(unmixed, gb, "step {step}: the blend stayed on screen");
+        // A plain frame after a blend shows only its own scene.
+        r.render_blend(&a, &b).unwrap();
+        let c = scene(2 * step + 1, &beam, &tile);
+        r.render(&c).unwrap();
+        r.sync().unwrap();
+        let plain = grab(&r);
+        assert_eq!(plain, full(&mut r, &c), "step {step}: blended pixels left behind");
+    }
+}
+
+fn wait_complete(r: &XRenderer, serial: u32) {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::Event;
+    let conn = r.connection();
+    loop {
+        if let Event::PresentCompleteNotify(c) = conn.wait_for_event().unwrap() {
+            if c.serial == serial {
+                return;
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs an X server (run under xvfb-run)"]
+fn flipped_frames_match_full_redraws() {
+    let mut r = XRenderer::open_window("flip test", SCREEN_WIDTH, SCREEN_HEIGHT).unwrap();
+    assert!(r.enable_flip().unwrap(), "no Present extension");
+    let (beam, tile) = images();
+    for step in 1..16 {
+        let (a, b) = (scene(2 * step - 1, &beam, &tile), scene(2 * step, &beam, &tile));
+        let blend = step % 3 == 0;
+        let serial = r.flip_frame(blend.then_some(&a), &b).unwrap();
+        wait_complete(&r, serial);
+        let shown = grab(&r);
+        // The reference: the copy path's full redraws of the same scenes.
+        r.invalidator().store(true, std::sync::atomic::Ordering::Relaxed);
+        r.render(&b).unwrap();
+        r.sync().unwrap();
+        let gb = grab(&r);
+        let mut worst = 0;
+        if blend {
+            r.invalidator().store(true, std::sync::atomic::Ordering::Relaxed);
+            r.render(&a).unwrap();
+            r.sync().unwrap();
+            let ga = grab(&r);
+            for i in (0..shown.len()).filter(|i| i % 4 != 3) {
+                let want = (ga[i] as i32 * 128 + gb[i] as i32 * 127 + 127) / 255;
+                worst = worst.max((shown[i] as i32 - want).abs());
+            }
+        } else {
+            for i in (0..shown.len()).filter(|i| i % 4 != 3) {
+                worst = worst.max((shown[i] as i32 - gb[i] as i32).abs());
+            }
+        }
+        assert!(worst <= 2, "step {step} (blend {blend}): flipped frame off by {worst}");
+    }
+}
+
+#[test]
+#[ignore = "needs an X server (run under xvfb-run)"]
+fn merged_blend_is_close_to_the_exact_blend() {
+    let mut r = XRenderer::open_window("merge test", SCREEN_WIDTH, SCREEN_HEIGHT).unwrap();
+    let (beam, tile) = images();
+    let full = |r: &mut XRenderer, s: &Scene| {
+        r.invalidator().store(true, std::sync::atomic::Ordering::Relaxed);
+        r.render(s).unwrap();
+        r.sync().unwrap();
+        grab(r)
+    };
+    let (mut total, mut off4, mut worst) = (0usize, 0usize, 0i32);
+    for step in 1..12 {
+        let (a, b) = (scene(2 * step - 1, &beam, &tile), scene(2 * step, &beam, &tile));
+        let merged = full(&mut r, &render::blend::blend(&a, &b));
+        let (ga, gb) = (full(&mut r, &a), full(&mut r, &b));
+        for i in (0..merged.len()).filter(|i| i % 4 != 3) {
+            let want = (ga[i] as i32 + gb[i] as i32 + 1) / 2;
+            let d = (merged[i] as i32 - want).abs();
+            total += 1;
+            if d > 4 {
+                off4 += 1;
+            }
+            worst = worst.max(d);
+        }
+    }
+    let share = off4 as f64 / total as f64;
+    println!("merged blend: {:.3}% of channels more than 4 levels from the exact blend, worst {worst}", share * 100.0);
+    // The test scenes jump much further between samples than the UI does (a tile moves 13 px, the
+    // list 7 px at a time), and moved text is drawn twice at half strength (see render::blend).
+    assert!(share < 0.02, "{:.3}% of channels more than 4 levels off", share * 100.0);
 }
