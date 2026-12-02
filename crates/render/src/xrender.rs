@@ -270,7 +270,7 @@ impl XRenderer {
         mark: &mut Instant,
     ) -> Result<Vec<Rectangle>, Error> {
         let screen = Rect::new(0, 0, self.width as u32, self.height as u32);
-        let damage = damage::between(shown, scene, screen, |item| self.bounds(item));
+        let damage = damage::between(shown, scene, screen, |item, out| self.cover(item, out));
         let mut rects = self.rects(&damage);
         rects.extend(extra);
         if rects.is_empty() {
@@ -357,7 +357,7 @@ impl XRenderer {
             self.shown = [None, None];
         }
         let screen = Rect::new(0, 0, self.width as u32, self.height as u32);
-        let mix_damage = damage::between(Some(earlier), newer, screen, |item| self.bounds(item));
+        let mix_damage = damage::between(Some(earlier), newer, screen, |item, out| self.cover(item, out));
         let mix = self.rects(&mix_damage);
         if mix.is_empty() {
             return self.render(newer);
@@ -427,7 +427,7 @@ impl XRenderer {
             self.draw_scene(f.picts[i], shown.as_ref(), newer, extra, &mut mark)?;
             if let Some(earlier) = earlier {
                 let screen = Rect::new(0, 0, self.width as u32, self.height as u32);
-                let mix_damage = damage::between(Some(earlier), newer, screen, |item| self.bounds(item));
+                let mix_damage = damage::between(Some(earlier), newer, screen, |item, out| self.cover(item, out));
                 let mix = self.rects(&mix_damage);
                 if !mix.is_empty() {
                     self.draw_into(1, earlier, &mut mark)?;
@@ -473,6 +473,15 @@ impl XRenderer {
     /// Pixels redrawn since the last call (both buffers, and the blend).
     pub fn take_damaged(&mut self) -> u64 {
         std::mem::take(&mut self.damaged)
+    }
+
+    /// Rectangles holding every pixel `item` can touch: its bounds, or strips along a rotated
+    /// image.
+    fn cover(&mut self, item: &Primitive, out: &mut Vec<Rect>) {
+        match item {
+            Primitive::Image(d) => d.cover(out),
+            _ => out.push(self.bounds(item)),
+        }
     }
 
     /// The screen area `item` can touch.
