@@ -31,15 +31,6 @@
 *.out
 *.app
 
-# Target executable
-/neomaster
-
-#Visual Studio stuff
-/.vs
-/Debug
-/x64
-
-/build
 *.swp
 *.swo
 
