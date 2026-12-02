@@ -45,7 +45,7 @@ pub enum MusicCmd {
     Play(PlayRequest),
     /// Append to the queue.
     Enqueue(Vec<String>),
-    /// Jump to a queue entry.
+    /// Jump to a queue entry (Music Assistant's index).
     PlayIndex(usize),
     /// Play the queue where it stands (N.MUSIC selected, or PLAY).
     Resume,
@@ -68,7 +68,7 @@ pub enum MusicEvent {
         uri: Option<String>,
         image: Arc<render::Image>,
     },
-    Queue(Vec<QueueEntry>),
+    Queue(ui::Queue),
     /// The built-in player started (true) or stopped (false) a stream.
     Stream(bool),
 }
@@ -81,7 +81,7 @@ impl std::fmt::Debug for MusicEvent {
             }
             MusicEvent::NowPlaying(n) => write!(f, "NowPlaying({:?})", n.as_ref().map(|n| (&n.title, n.playing))),
             MusicEvent::Art { uri, image } => write!(f, "Art({uri:?}, {}x{})", image.width, image.height),
-            MusicEvent::Queue(q) => write!(f, "Queue({} entries)", q.len()),
+            MusicEvent::Queue(q) => write!(f, "Queue({} entries, current {:?})", q.entries.len(), q.current.map(|c| q.first + c)),
             MusicEvent::Stream(s) => write!(f, "Stream({s})"),
         }
     }
@@ -243,6 +243,8 @@ const NOW_PLAYING_SIZE: u32 = 512;
 const READY_WAIT: Duration = Duration::from_secs(20);
 /// The queue entries mirrored for the QUEUE view.
 const QUEUE_LIMIT: usize = 500;
+/// How many of the tracks played before the current one the QUEUE view lists.
+const QUEUE_PLAYED: usize = 200;
 
 /// Cover images from the atlas file of the current generation.
 struct AtlasCovers(Atlas);
@@ -294,8 +296,9 @@ pub fn load_library(cfg: &library::sync::SyncConfig) -> library::Result<ui::Libr
     for (pos, r) in all(Kind::Track)?.into_iter().enumerate() {
         track_index.insert(r.item_id.clone(), lib.tracks.len());
         lib.tracks.push(ui::library::Track {
-            title: r.name.clone(),
-            artist: r.subtitle.clone(),
+            title: ui::text::title_case(&r.name),
+            number: r.track_no.and_then(|n| u32::try_from(n).ok()),
+            artist: ui::text::title_case(&r.subtitle),
             album: None,
             uri: r.uri.clone(),
             // the store's browse order (sort names, articles dropped)
@@ -313,8 +316,8 @@ pub fn load_library(cfg: &library::sync::SyncConfig) -> library::Result<ui::Libr
             lib.tracks[*t].album = Some(a);
         }
         lib.albums.push(ui::library::Album {
-            title: r.name.clone(),
-            artist: r.subtitle.clone(),
+            title: ui::text::album_title(&r.name),
+            artist: ui::text::title_case(&r.subtitle),
             tracks,
             uri: r.uri.clone(),
             // the store's browse order (sort names, articles dropped)
@@ -324,7 +327,12 @@ pub fn load_library(cfg: &library::sync::SyncConfig) -> library::Result<ui::Libr
     }
     for (pos, r) in all(Kind::Artist)?.into_iter().enumerate() {
         let albums = store.artist_albums(&r.item_id)?.iter().filter_map(|a| album_index.get(&a.item_id).copied()).collect();
-        lib.artists.push(ui::library::Artist { name: r.name.clone(), albums, uri: r.uri.clone(), sort: format!("{pos:08}") });
+        lib.artists.push(ui::library::Artist {
+            name: ui::text::title_case(&r.name),
+            albums,
+            uri: r.uri.clone(),
+            sort: format!("{pos:08}"),
+        });
     }
     Ok(lib)
 }
@@ -418,8 +426,8 @@ struct Actor {
     queue: Option<String>,
     /// ... published for N.RADIO, which plays on the same queue.
     queue_watch: watch::Sender<Option<String>>,
-    /// Where the current item is in MA's queue. MA keeps what has played before it; the QUEUE
-    /// view, as the stock one, lists from the current item on.
+    /// Where the current item is in MA's queue. MA keeps what has played before it, and the
+    /// QUEUE view, as the stock one, lists that too (up to [`QUEUE_PLAYED`] tracks of it).
     queue_offset: usize,
     /// How many items MA's queue holds.
     queue_len: i64,
@@ -469,10 +477,12 @@ impl Actor {
     fn now_playing(&mut self, q: &ma_client::PlayerQueue) {
         let np = ma_client::NowPlaying::from_queue(q);
         let has_item = q.current_item.is_some();
+        // as the stock shows tags (and sends them to link rooms): title case, "Unknown Album"
         let ui_np = has_item.then(|| NowPlaying {
-            title: np.title.clone(),
-            artist: np.artist.clone(),
-            album: np.album.clone(),
+            title: ui::text::title_case(&np.title),
+            number: np.track_number.and_then(|n| u32::try_from(n).ok()),
+            artist: ui::text::title_case(&np.artist),
+            album: if np.album.is_empty() { String::new() } else { ui::text::album_title(&np.album) },
             uri: np.uri.clone(),
             album_uri: np.album_uri.clone(),
             cover: Cover::default(),
@@ -490,15 +500,17 @@ impl Actor {
 
     async fn refresh_queue_items(&self) {
         let Some(queue) = &self.queue else { return };
-        let items = match self.client.queue_items(queue, self.queue_offset, QUEUE_LIMIT).await {
+        let first = self.queue_offset.saturating_sub(QUEUE_PLAYED);
+        let current = self.queue_offset - first;
+        let items = match self.client.queue_items(queue, first, QUEUE_LIMIT).await {
             Ok(i) => i,
             Err(e) => {
                 warn!("N.MUSIC: reading the queue: {e}");
                 return;
             }
         };
-        // The covers of the tracks a NEXT or two away (the list starts at the current one).
-        let ahead: Vec<String> = items.iter().skip(1).take(2).filter_map(|i| i.cover_proxy_id()).collect();
+        // The covers of the tracks a NEXT or two away.
+        let ahead: Vec<String> = items.iter().skip(current + 1).take(2).filter_map(|i| i.cover_proxy_id()).collect();
         self.art.prefetch(ahead.iter().map(String::as_str));
         let cfg = self.sync_cfg.clone();
         let entries = tokio::task::spawn_blocking(move || {
@@ -508,27 +520,29 @@ impl Actor {
                 .map(|it| {
                     // MA names queue items "artist - title"; the track's own name reads as the
                     // stock queue does
-                    let (title, artist, uri) = match &it.media_item {
+                    let (title, number, artist, uri) = match &it.media_item {
                         Some(ma_client::MediaItem::Track(t)) => (
-                            t.name.clone(),
-                            t.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "),
+                            ui::text::title_case(&t.name),
+                            t.track_number.and_then(|n| u32::try_from(n).ok()),
+                            ui::text::title_case(&t.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")),
                             Some(t.uri.clone()),
                         ),
-                        Some(mi) => (it.name.clone(), String::new(), mi.uri().map(str::to_owned)),
-                        None => (it.name.clone(), String::new(), None),
+                        Some(mi) => (it.name.clone(), None, String::new(), mi.uri().map(str::to_owned)),
+                        None => (it.name.clone(), None, String::new(), None),
                     };
                     let proxy = it.image.as_ref().and_then(|i| i.proxy_id.clone());
                     let slot = match (&store, &proxy) {
                         (Some(s), Some(p)) => s.cover_slot(p).ok().flatten(),
                         _ => None,
                     };
-                    QueueEntry { title, artist, uri, cover: Cover { slot, rgb: None } }
+                    QueueEntry { title, number, artist, uri, cover: Cover { slot, rgb: None } }
                 })
                 .collect::<Vec<_>>()
         })
         .await
         .unwrap_or_default();
-        self.send(MusicEvent::Queue(entries));
+        let current = (current < entries.len()).then_some(current);
+        self.send(MusicEvent::Queue(ui::Queue { entries, first, current }));
     }
 
     /// The queue to play on, waiting a while for MA and the player to be there.
@@ -590,7 +604,7 @@ impl Actor {
                 let uris: Vec<&str> = uris.iter().map(String::as_str).collect();
                 c.play_media(&q, &uris, QueueOption::Add).await
             }
-            MusicCmd::PlayIndex(i) => c.play_index(&q, (self.queue_offset + *i) as i64).await,
+            MusicCmd::PlayIndex(i) => c.play_index(&q, *i as i64).await,
             MusicCmd::Resume => c.play(&q).await,
             MusicCmd::Pause => c.pause(&q).await,
             MusicCmd::PlayPause => c.play_pause(&q).await,

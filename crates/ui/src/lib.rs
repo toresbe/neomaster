@@ -14,6 +14,7 @@ pub mod idle;
 pub mod library;
 pub mod motion;
 pub mod settings_menu;
+pub mod text;
 pub mod volume;
 pub mod wheel;
 
@@ -27,7 +28,7 @@ use render::{Color, Image, Scene};
 pub use assets::Assets;
 pub use idle::IdleConfig;
 use idle::{Idle, IdleAction};
-pub use library::{Cover, CoverSource, Library, NowPlaying, PlayRequest, QueueEntry};
+pub use library::{Cover, CoverSource, Library, NowPlaying, PlayRequest, Queue, QueueEntry};
 
 /// A monotonic timestamp, as a duration since an arbitrary fixed epoch.
 pub type Time = Duration;
@@ -58,8 +59,14 @@ pub enum Effect {
     Standby,
     /// The SETTINGS menu opened: the core should refresh [`Ui::set_facts`].
     SettingsOpened,
-    /// Play this N.RADIO preset (GO on the PRESETS list).
+    /// Play this N.RADIO favourite (GO on a numbered slot of FAVOURITES).
     PlayPreset(u8),
+    /// Long GO on a station, released on slot `number` of the ADD TO menu: that favourite is now
+    /// this station (stock: nothing goes on the Masterlink).
+    SetFavourite {
+        number: u8,
+        station: StationPick,
+    },
     /// Play this station from the N.RADIO directory (GENRES, COUNTRIES, LANGUAGES, NAMES).
     PlayStation(StationPick),
     /// A choice was made in the SETTINGS menu: these are the settings now. The core saves them
@@ -82,6 +89,8 @@ pub struct StationPick {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
     PlayPause,
+    /// A long GO on now-playing (stock: pauses, and now-playing shows PAUSE).
+    Pause,
     Previous,
     Next,
 }
@@ -116,8 +125,8 @@ enum Root {
     Artists,
     Covers,
     Mode,
-    /// N.RADIO's numbered presets.
-    Presets,
+    /// N.RADIO's FAVOURITES: the four colour lists, then the numbered slots.
+    RadioFavourites,
     /// The N.RADIO directory by genre, country, language, and all stations by name.
     RadioGenres,
     RadioCountries,
@@ -144,20 +153,37 @@ pub fn n_music_zones() -> Vec<Zone> {
     ]
 }
 
-/// N.RADIO: the numbered presets, the station directory and MODE, now-playing at both ends.
+/// N.RADIO as captured (shot 0082, 2 Dec run): top to bottom MODE, GENRES, LANGUAGES,
+/// COUNTRIES, NAMES, FAVOURITES; now-playing at both ends.
 pub fn n_radio_zones() -> Vec<Zone> {
     use ViewKind::*;
     let z = |name, kind, root| Zone { name, kind, root };
     vec![
         z("NOW PLAYING", NowPlaying, Root::None),
-        z("PRESETS", List, Root::Presets),
-        z("GENRES", List, Root::RadioGenres),
+        z("FAVOURITES", List, Root::RadioFavourites),
+        z("NAMES", List, Root::RadioNames),
         z("COUNTRIES", List, Root::RadioCountries),
         z("LANGUAGES", List, Root::RadioLanguages),
-        z("NAMES", List, Root::RadioNames),
+        z("GENRES", List, Root::RadioGenres),
         z("MODE", Menu, Root::Mode),
         z("NOW PLAYING", NowPlaying, Root::None),
     ]
+}
+
+/// A.AUX as captured (C14, 2 Dec run): only MODE on the arc, now-playing at both ends.
+pub fn a_aux_zones() -> Vec<Zone> {
+    use ViewKind::*;
+    let z = |name, kind, root| Zone { name, kind, root };
+    vec![z("NOW PLAYING", NowPlaying, Root::None), z("MODE", Menu, Root::Mode), z("NOW PLAYING", NowPlaying, Root::None)]
+}
+
+/// The zone sets a source puts on the arc.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZoneSet {
+    Music,
+    Radio,
+    Aux,
+    Settings,
 }
 
 /// A pointer value that shows zone `i` of `zones`: the bottom or top end for now-playing, the
@@ -211,10 +237,12 @@ enum Item {
     Track(usize),
     /// An entry of the play queue (index into the queue).
     Queued(usize),
+    /// The QUEUE view's first row (stock: PREVIOUS QUEUE, above the queue itself).
+    PreviousQueue,
     Label(&'static str),
     Source(&'static str),
-    /// An N.RADIO preset (index into the preset list).
-    Preset(usize),
+    /// A numbered N.RADIO favourite slot, filled or empty (1..=99).
+    Slot(u8),
     /// A genre, country or language of the N.RADIO directory (index into its list).
     RadioGroup(RadioList, u32),
     /// A station of the N.RADIO directory (index into its stations).
@@ -235,13 +263,20 @@ struct Level {
     scroll: f32,
     /// Sorted by name, so the wheel shows the first letter while it turns.
     alphabetical: bool,
-    /// The album these tracks belong to (GO on one plays the album from that track).
-    container: Option<String>,
+    /// Tracks show their number ("N - title"): the album and track lists, not TITLES.
+    numbered: bool,
 }
 
 impl Level {
     fn new(items: Vec<Item>) -> Level {
-        Level { items, cursor: 0, scroll: 0.0, alphabetical: false, container: None }
+        Level { items, cursor: 0, scroll: 0.0, alphabetical: false, numbered: false }
+    }
+
+    /// The same list with the cursor (and the drawn position) on row `i`.
+    fn at(mut self, i: usize) -> Level {
+        self.cursor = i.min(self.items.len().saturating_sub(1));
+        self.scroll = self.cursor as f32;
+        self
     }
 }
 
@@ -255,6 +290,20 @@ enum ArtKey {
 /// The long-GO menu: four colour favourites, ADD TO QUEUE (where it opens), then playlists.
 const CONTEXT_ENTRIES: [&str; 10] = ["RED", "GREEN", "YELLOW", "BLUE", "ADD TO  QUEUE", "01", "02", "03", "04", "05"];
 const CONTEXT_DEFAULT: usize = 4;
+
+/// Which long-GO menu is open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ContextKind {
+    /// N.MUSIC's: [`CONTEXT_ENTRIES`].
+    Music,
+    /// N.RADIO's ADD TO on a station: the numbered favourite slots, opening on 01; releasing GO
+    /// puts the station in the slot under the cursor.
+    AddTo(StationPick),
+}
+
+/// How many numbered slots FAVOURITES and ADD TO show: the highest one in use and one more, at
+/// least [`MIN_SLOTS`] (the stock showed 01-08 and more below; its exact count is not captured).
+const MIN_SLOTS: u8 = 10;
 
 /// What plays from outside the library (AirPlay): the now-playing view shows this instead of
 /// the library's track while it is set.
@@ -319,6 +368,15 @@ pub struct Ui {
     /// How the wheel moves lists: [`motion::DEFAULT`], or whichever the lab picked.
     motion: motion::Motion,
     queue: Vec<QueueEntry>,
+    /// Music Assistant's index of `queue[0]`, and the entry playing now.
+    queue_first: usize,
+    queue_current: Option<usize>,
+    /// No source picked since boot (or since the room let go of us): the arc's label follows
+    /// the pointer, but the view stays the MODE list (2 Dec run, shots 0304-0312).
+    no_source: bool,
+    /// The directory list an N.RADIO station was picked from, and where in it: LEFT and RIGHT
+    /// on now-playing step through it (C7). `None`: the favourites, which the core steps.
+    radio_list: Option<(Vec<u32>, usize)>,
     now: Option<NowPlaying>,
     external: Option<External>,
     /// A source with nothing to show but its name (A.AUX): now-playing shows only that.
@@ -334,8 +392,9 @@ pub struct Ui {
     volume_level_from: f32,
     volume_level_at: Time,
     volume_shown_since: Time,
-    /// Long GO: the context menu, open while GO is held.
+    /// Long GO: the context menu, open while GO is held (the row under the cursor).
     context: Option<usize>,
+    context_kind: ContextKind,
     context_scroll: f32,
     go_long: bool,
     last_step: Time,
@@ -383,6 +442,10 @@ impl Ui {
             lab: false,
             motion: motion::Motion::new(motion::DEFAULT),
             queue: Vec::new(),
+            queue_first: 0,
+            queue_current: None,
+            no_source: true,
+            radio_list: None,
             now: None,
             external: None,
             plain_source: None,
@@ -394,6 +457,7 @@ impl Ui {
             volume_level_at: Time::ZERO,
             volume_shown_since: Time::ZERO,
             context: None,
+            context_kind: ContextKind::Music,
             context_scroll: CONTEXT_DEFAULT as f32,
             go_long: false,
             last_step: Time::ZERO,
@@ -427,7 +491,11 @@ impl Ui {
         };
         match root {
             Root::None => Level::new(vec![]),
-            Root::Queue => Level::new((0..self.queue.len()).map(Item::Queued).collect()),
+            Root::Queue => {
+                let items = std::iter::once(Item::PreviousQueue).chain((0..self.queue.len()).map(Item::Queued)).collect();
+                // on the track playing, the row after PREVIOUS QUEUE
+                Level::new(items).at(self.queue_current.map_or(0, |c| c + 1))
+            }
             Root::Favourites => {
                 Level::new(["RED", "GREEN", "YELLOW", "BLUE", "RECENTLY ADDED"].into_iter().map(Item::Label).collect())
             }
@@ -450,7 +518,13 @@ impl Ui {
                 sorted(Level::new(a.into_iter().map(Item::Artist).collect()))
             }
             Root::Mode => Level::new(self.sources.iter().copied().map(Item::Source).collect()),
-            Root::Presets => Level::new((0..self.presets.len()).map(Item::Preset).collect()),
+            Root::RadioFavourites => Level::new(
+                ["RED", "GREEN", "YELLOW", "BLUE"]
+                    .into_iter()
+                    .map(Item::Label)
+                    .chain((1..=self.slot_count()).map(Item::Slot))
+                    .collect(),
+            ),
             Root::RadioGenres => {
                 Level::new((0..self.radio_dir.genres.len() as u32).map(|i| Item::RadioGroup(RadioList::Genres, i)).collect())
             }
@@ -467,7 +541,18 @@ impl Ui {
         }
     }
 
+    /// The zone whose view shows: the pointer's, or MODE before any source is picked.
     fn zone_index(&self) -> usize {
+        if self.no_source {
+            if let Some(m) = self.zones.iter().position(|z| z.root == Root::Mode) {
+                return m;
+            }
+        }
+        self.pointer_zone()
+    }
+
+    /// The zone the pointer picks (the label lit on the arc).
+    fn pointer_zone(&self) -> usize {
         if self.idle_now_playing {
             return 0;
         }
@@ -533,12 +618,35 @@ impl Ui {
             Item::Artist(a) => self.lib.artists[a].name.clone(),
             Item::Album(a) => self.lib.albums[a].title.clone(),
             Item::Track(t) => self.lib.tracks[t].title.clone(),
-            Item::Queued(q) => self.queue.get(q).map(|e| e.title.clone()).unwrap_or_default(),
+            Item::Queued(q) => self.queue.get(q).map(|e| text::numbered(e.number, &e.title)).unwrap_or_default(),
+            Item::PreviousQueue => "PREVIOUS QUEUE".to_string(),
             Item::Label(s) | Item::Source(s) => s.to_string(),
-            Item::Preset(i) => self.presets.get(i).map(|(n, name)| format!("{n}  {name}")).unwrap_or_default(),
+            Item::Slot(n) => self.slot_label(n),
             Item::RadioGroup(l, i) => self.radio_group(l, i).map(|c| c.name.clone()).unwrap_or_default(),
             Item::Station(i) => self.radio_dir.stations.get(i as usize).map(|s| s.name.to_string()).unwrap_or_default(),
         }
+    }
+
+    /// A row as a list shows it: tracks numbered in the album and track lists.
+    fn row_label(&self, level: &Level, item: Item) -> String {
+        match item {
+            Item::Track(t) if level.numbered => text::numbered(self.lib.tracks[t].number, &self.lib.tracks[t].title),
+            _ => self.label(item),
+        }
+    }
+
+    /// A favourite slot as FAVOURITES and ADD TO show it: "01 BBC World Service", or only
+    /// "01" while empty.
+    fn slot_label(&self, n: u8) -> String {
+        match self.presets.iter().find(|(p, _)| *p == n) {
+            Some((_, name)) => format!("{n:02} {name}"),
+            None => format!("{n:02}"),
+        }
+    }
+
+    fn slot_count(&self) -> u8 {
+        let highest = self.presets.iter().map(|(n, _)| *n).max().unwrap_or(0);
+        highest.saturating_add(1).clamp(MIN_SLOTS, radio::presets::MAX_NUMBER)
     }
 
     fn radio_group(&self, list: RadioList, i: u32) -> Option<&radio::directory::Category> {
@@ -563,19 +671,82 @@ impl Ui {
 
     /// The arc shows N.RADIO's zones.
     pub fn in_radio(&self) -> bool {
-        self.zones.iter().any(|z| z.root == Root::Presets)
+        self.zone_set() == ZoneSet::Radio
+    }
+
+    fn zone_set(&self) -> ZoneSet {
+        if self.zones.iter().any(|z| matches!(z.root, Root::Settings(_))) {
+            ZoneSet::Settings
+        } else if self.zones.iter().any(|z| z.root == Root::RadioFavourites) {
+            ZoneSet::Radio
+        } else if self.zones.iter().any(|z| z.root == Root::Artists) {
+            ZoneSet::Music
+        } else {
+            ZoneSet::Aux
+        }
+    }
+
+    /// Start with N.MUSIC's lists to browse, as if it had been picked in MODE, rather than in
+    /// the after-boot no-source state (tests and demos).
+    pub fn browsing(mut self) -> Ui {
+        self.no_source = false;
+        self
+    }
+
+    /// No source picked since boot, or since the room let go of us.
+    pub fn no_source(&self) -> bool {
+        self.no_source
     }
 
     pub fn in_settings(&self) -> bool {
         self.zones.iter().any(|z| matches!(z.root, Root::Settings(_)))
     }
 
-    fn drill(&self, item: Item) -> Option<Level> {
+    /// LEFT on `item` in `from`. As the stock does (C2): an artist opens the whole album list,
+    /// on that artist's albums; an album opens the whole track list, on that album's tracks.
+    /// Neither is filtered, and RIGHT goes back.
+    fn drill(&self, item: Item, from: &Level) -> Option<Level> {
+        let lib = &self.lib;
         match item {
-            Item::Artist(a) => Some(Level::new(self.lib.artists[a].albums.iter().map(|x| Item::Album(*x)).collect())),
+            Item::Artist(a) => {
+                // albums by artist, in ARTISTS order, each artist's newest first
+                let mut artists: Vec<usize> = (0..lib.artists.len()).collect();
+                artists.sort_by(|x, y| lib.artists[*x].sort.cmp(&lib.artists[*y].sort));
+                let mut seen = vec![false; lib.albums.len()];
+                let mut albums = Vec::with_capacity(lib.albums.len());
+                let mut at = None;
+                for ar in artists {
+                    if ar == a {
+                        at = Some(albums.len());
+                    }
+                    for &al in &lib.artists[ar].albums {
+                        if !std::mem::replace(&mut seen[al], true) {
+                            albums.push(al);
+                        }
+                    }
+                }
+                albums.extend(lib.albums_in_order().into_iter().filter(|al| !seen[*al]));
+                let at = at.filter(|_| !lib.artists[a].albums.is_empty()).unwrap_or(0);
+                Some(Level::new(albums.into_iter().map(Item::Album).collect()).at(at))
+            }
             Item::Album(a) => {
-                let mut l = Level::new(self.lib.albums[a].tracks.iter().map(|x| Item::Track(*x)).collect());
-                l.container = Some(self.lib.albums[a].uri.clone());
+                // the albums in the order of the list LEFT was pressed in
+                let order: Vec<usize> = if from.items.iter().all(|i| matches!(i, Item::Album(_))) {
+                    from.items.iter().filter_map(|i| if let Item::Album(x) = i { Some(*x) } else { None }).collect()
+                } else {
+                    lib.albums_in_order()
+                };
+                let mut tracks = Vec::with_capacity(lib.tracks.len());
+                let mut at = 0;
+                for al in order {
+                    if al == a {
+                        at = tracks.len();
+                    }
+                    tracks.extend(lib.albums[al].tracks.iter().copied());
+                }
+                tracks.extend((0..lib.tracks.len()).filter(|t| lib.tracks[*t].album.is_none()));
+                let mut l = Level::new(tracks.into_iter().map(Item::Track).collect()).at(at);
+                l.numbered = true;
                 Some(l)
             }
             Item::Label(_) => Some(Level::new(vec![])),
@@ -586,20 +757,27 @@ impl Ui {
         }
     }
 
+    /// LEFT in the view shown: drill into the item under the cursor.
+    fn drill_current(&self) -> Option<Level> {
+        let level = self.level()?;
+        let item = *level.items.get(level.cursor)?;
+        self.drill(item, level)
+    }
+
     fn current_item(&self) -> Option<Item> {
         self.level().and_then(|l| l.items.get(l.cursor).copied())
     }
 
-    /// N.RADIO's presets (number, name), for the PRESETS list.
+    /// N.RADIO's presets (number, name), for FAVOURITES' numbered slots and ADD TO.
     pub fn set_radio_presets(&mut self, presets: Vec<(u8, String)>) {
         if presets == self.presets {
             return;
         }
         self.presets = presets;
-        let l = self.root_level(Root::Presets);
-        if let Some(z) = self.zones.iter().position(|z| z.root == Root::Presets) {
-            let cursor = self.stacks[z][0].cursor.min(l.items.len().saturating_sub(1));
-            self.stacks[z] = vec![Level { cursor, scroll: cursor as f32, ..l }];
+        let l = self.root_level(Root::RadioFavourites);
+        if let Some(z) = self.zones.iter().position(|z| z.root == Root::RadioFavourites) {
+            let cursor = self.stacks[z][0].cursor;
+            self.stacks[z] = vec![l.at(cursor)];
         }
     }
 
@@ -615,20 +793,52 @@ impl Ui {
     }
 
     /// Swap the arc's zones to follow a source picked elsewhere (a link room, the remote):
-    /// N.RADIO's presets for N.RADIO, N.MUSIC's lists for the others. SETTINGS stays.
+    /// N.RADIO's lists for N.RADIO, MODE alone for A.AUX (when [`Ui::set_plain_source`] says
+    /// so), N.MUSIC's lists for the others. SETTINGS stays, unless no source was picked yet.
     pub fn show_source_zones(&mut self, radio: bool, now: Time) {
-        if self.in_settings() || radio == self.in_radio() {
+        let set = if radio {
+            ZoneSet::Radio
+        } else if self.plain_source.is_some() {
+            ZoneSet::Aux
+        } else {
+            ZoneSet::Music
+        };
+        let was_none = std::mem::replace(&mut self.no_source, false);
+        if !was_none && (self.in_settings() || set == self.zone_set()) {
             return;
         }
-        self.swap_zones(if radio { n_radio_zones() } else { n_music_zones() }, self.radio_source_or(radio), now);
+        let source = match set {
+            ZoneSet::Radio => self.radio_source,
+            ZoneSet::Aux => "A.AUX",
+            _ => self.sources.first().copied().unwrap_or("N.MUSIC"),
+        };
+        self.swap_zones(Self::zones_of(set, false), source, now);
     }
 
-    fn radio_source_or(&self, radio: bool) -> &'static str {
-        if radio {
-            self.radio_source
-        } else {
-            self.sources.first().copied().unwrap_or("N.MUSIC")
+    fn zones_of(set: ZoneSet, hidden: bool) -> Vec<Zone> {
+        match set {
+            ZoneSet::Music => n_music_zones(),
+            ZoneSet::Radio => n_radio_zones(),
+            ZoneSet::Aux => a_aux_zones(),
+            ZoneSet::Settings => settings_zones(hidden),
         }
+    }
+
+    /// Back to the state after boot, before any source is picked (stock, when the room lets go
+    /// of us: C12, C15): N.MUSIC's labels on the arc, but only the label follows the pointer and
+    /// the view stays the MODE list; nothing playing. The backlight is left alone (see
+    /// [`Ui::blank`]).
+    pub fn clear_source(&mut self, now: Time) {
+        self.no_source = true;
+        self.now = None;
+        self.external = None;
+        self.plain_source = None;
+        self.radio_list = None;
+        self.context = None;
+        self.idle_now_playing = false;
+        self.idle.set_playing(false);
+        let first = self.sources.first().copied().unwrap_or("N.MUSIC");
+        self.swap_zones(n_music_zones(), first, now);
     }
 
     /// New zones; MODE keeps its cursor on `source`.
@@ -643,12 +853,19 @@ impl Ui {
         self.switch = Some(Switch { from: None, start: now });
     }
 
+    /// The QUEUE view after the queue changed: on the track playing, unless it is being looked
+    /// at, when it keeps its row.
     fn refresh_queue(&mut self) {
         let q = self.root_level(Root::Queue);
         if let Some(z) = self.zones.iter().position(|z| z.root == Root::Queue) {
-            let cursor = self.stacks[z][0].cursor.min(q.items.len().saturating_sub(1));
-            self.stacks[z][0].items = q.items;
-            self.stacks[z][0].cursor = cursor;
+            let shown = self.zone_index() == z;
+            let l = &mut self.stacks[z][0];
+            let cursor = if shown { l.cursor.min(q.items.len().saturating_sub(1)) } else { q.cursor };
+            l.items = q.items;
+            l.cursor = cursor;
+            if !shown {
+                l.scroll = cursor as f32;
+            }
         }
     }
 
@@ -685,9 +902,11 @@ impl Ui {
         }
         match input {
             Input::Pointer(p) => {
+                // one click per label crossed, also while no source shows only the MODE list
+                let label = self.pointer_zone();
                 self.idle_now_playing = false;
                 self.set_pointer(p);
-                if self.zone_index() != before {
+                if self.pointer_zone() != label {
                     fx.push(Effect::Click);
                 }
             }
@@ -713,26 +932,42 @@ impl Ui {
                 }
             }
             Input::Pressed(Button::Go) => self.go_long = false,
-            // a long GO on now-playing is not a play/pause
-            Input::LongPress(Button::Go) if self.on_now_playing() => self.go_long = true,
-            Input::LongPress(Button::Go) => {
-                if matches!(self.current_item(), Some(Item::Track(_) | Item::Album(_) | Item::Artist(_))) {
-                    self.go_long = true;
-                    self.context = Some(CONTEXT_DEFAULT);
-                    self.context_scroll = CONTEXT_DEFAULT as f32;
-                    fx.push(Effect::Click);
-                }
+            // A.AUX's now-playing is only its name: the stock ignores GO, LEFT and RIGHT there
+            Input::Pressed(_) | Input::Released(_) | Input::LongPress(_)
+                if self.on_now_playing() && self.plain_source.is_some() =>
+            {
+                self.go_long = true;
             }
+            // a long GO on now-playing pauses (stock), and the release plays nothing
+            Input::LongPress(Button::Go) if self.on_now_playing() => {
+                self.go_long = true;
+                fx.extend(self.transport(Transport::Pause));
+            }
+            Input::LongPress(Button::Go) => fx.extend(self.open_context()),
             Input::Released(Button::Go) if self.context.is_none() && !self.go_long && self.on_now_playing() => {
                 fx.extend(self.transport(Transport::PlayPause));
             }
-            Input::Pressed(Button::Left) if self.on_now_playing() => fx.extend(self.transport(Transport::Previous)),
-            Input::Pressed(Button::Right) if self.on_now_playing() => fx.extend(self.transport(Transport::Next)),
+            Input::Pressed(b @ (Button::Left | Button::Right)) if self.on_now_playing() => {
+                let next = b == Button::Right;
+                match self.radio_step(if next { 1 } else { -1 }) {
+                    Some(step) => fx.extend(step),
+                    None => fx.extend(self.transport(if next { Transport::Next } else { Transport::Previous })),
+                }
+            }
             Input::Released(Button::Go) => {
                 if let Some(entry) = self.context.take() {
-                    if entry == CONTEXT_DEFAULT {
-                        if let Some(item) = self.current_item() {
-                            fx.extend(self.enqueue(item));
+                    let kind = std::mem::replace(&mut self.context_kind, ContextKind::Music);
+                    match kind {
+                        ContextKind::Music if entry == CONTEXT_DEFAULT => {
+                            if let Some(item) = self.current_item() {
+                                fx.extend(self.enqueue(item));
+                            }
+                        }
+                        ContextKind::Music => {}
+                        ContextKind::AddTo(station) => {
+                            let number = entry as u8 + 1;
+                            self.store_favourite(number, &station.name);
+                            fx.push(Effect::SetFavourite { number, station });
                         }
                     }
                 } else if !self.go_long {
@@ -740,12 +975,10 @@ impl Ui {
                 }
             }
             Input::Pressed(Button::Left) => {
-                if let Some(item) = self.current_item() {
-                    if let Some(level) = self.drill(item) {
-                        let z = self.zone_index();
-                        self.stacks[z].push(level);
-                        fx.push(Effect::Click);
-                    }
+                if let Some(level) = self.drill_current() {
+                    let z = self.zone_index();
+                    self.stacks[z].push(level);
+                    fx.push(Effect::Click);
                 }
             }
             Input::Pressed(Button::Right) => {
@@ -759,6 +992,84 @@ impl Ui {
         }
         self.note_view_change(before, now);
         fx
+    }
+
+    /// A long GO in a list: N.MUSIC's menu on an artist, album or track, ADD TO on an N.RADIO
+    /// station.
+    fn open_context(&mut self) -> Vec<Effect> {
+        let (kind, at) = match self.current_item() {
+            Some(Item::Track(_) | Item::Album(_) | Item::Artist(_)) => (ContextKind::Music, CONTEXT_DEFAULT),
+            Some(Item::Station(i)) => match self.station_pick(i) {
+                Some(pick) => (ContextKind::AddTo(pick), 0),
+                None => return vec![],
+            },
+            _ => return vec![],
+        };
+        self.go_long = true;
+        self.context_kind = kind;
+        self.context = Some(at);
+        self.context_scroll = at as f32;
+        vec![Effect::Click]
+    }
+
+    /// The long-GO menu's rows.
+    fn context_entries(&self) -> Vec<String> {
+        match self.context_kind {
+            ContextKind::Music => CONTEXT_ENTRIES.iter().map(|e| e.to_string()).collect(),
+            ContextKind::AddTo(_) => (1..=self.slot_count()).map(|n| self.slot_label(n)).collect(),
+        }
+    }
+
+    /// Show a station in favourite slot `number` at once; the core saves it and sends the
+    /// presets back.
+    fn store_favourite(&mut self, number: u8, name: &str) {
+        let mut presets = self.presets.clone();
+        presets.retain(|(n, _)| *n != number);
+        presets.push((number, name.to_string()));
+        presets.sort_by_key(|(n, _)| *n);
+        self.set_radio_presets(presets);
+    }
+
+    fn station_pick(&self, i: u32) -> Option<StationPick> {
+        let st = self.radio_dir.stations.get(i as usize)?;
+        Some(StationPick { name: st.name.to_string(), uri: st.uri(), url: st.url.to_string() })
+    }
+
+    /// LEFT or RIGHT on N.RADIO's now-playing, for a station picked from a directory list: the
+    /// station `delta` rows from it in that list (C7). `None` where the core steps (favourites,
+    /// N.MUSIC, AirPlay).
+    fn radio_step(&mut self, delta: i32) -> Option<Vec<Effect>> {
+        if !self.in_radio() {
+            return None;
+        }
+        let (list, at) = self.radio_list.as_mut()?;
+        let new = *at as i32 + delta;
+        if new < 0 || new >= list.len() as i32 {
+            return Some(vec![]);
+        }
+        *at = new as usize;
+        let station = list[new as usize];
+        let pick = self.station_pick(station)?;
+        self.now_playing_station(station);
+        Some(vec![Effect::Click, Effect::PlayStation(pick)])
+    }
+
+    /// Show a directory station on now-playing at once, until Music Assistant reports it.
+    fn now_playing_station(&mut self, i: u32) {
+        let Some(st) = self.radio_dir.stations.get(i as usize) else { return };
+        self.now = Some(NowPlaying {
+            title: st.name.to_string(),
+            artist: format!("N.RADIO · {}", st.country),
+            playing: true,
+            ..Default::default()
+        });
+        self.idle.set_playing(true);
+    }
+
+    /// N.RADIO tuned a favourite (a Beo4 number, the favourites list, a link room): LEFT and
+    /// RIGHT on now-playing step the favourites again.
+    pub fn radio_tuned_favourite(&mut self) {
+        self.radio_list = None;
     }
 
     /// A short standby (the keyboard's S in `--sim`). As captured on the stock UI: the first
@@ -815,6 +1126,8 @@ impl Ui {
         let woke = self.idle.input(now, true);
         self.context = None;
         self.idle_now_playing = true;
+        // a source plays now: out of the after-boot MODE list (the arc keeps N.MUSIC's labels)
+        self.no_source = false;
         if woke {
             vec![Effect::Backlight(true)]
         } else {
@@ -842,8 +1155,10 @@ impl Ui {
     }
 
     fn step(&mut self, steps: i32) -> Vec<Effect> {
-        if let Some(c) = self.context.as_mut() {
-            let new = (*c as i32 + steps).clamp(0, CONTEXT_ENTRIES.len() as i32 - 1) as usize;
+        if let Some(c) = self.context {
+            let len = self.context_entries().len();
+            let c = self.context.insert(c);
+            let new = (*c as i32 + steps).clamp(0, len as i32 - 1) as usize;
             if new == *c {
                 return vec![];
             }
@@ -880,11 +1195,22 @@ impl Ui {
     }
 
     fn transport(&mut self, t: Transport) -> Vec<Effect> {
-        if t == Transport::PlayPause {
-            // shown at once; Music Assistant's report follows
-            if let Some(np) = self.now.as_mut() {
-                np.playing = !np.playing;
+        // shown at once; Music Assistant's report follows
+        match t {
+            Transport::PlayPause => {
+                if let Some(np) = self.now.as_mut() {
+                    np.playing = !np.playing;
+                }
             }
+            Transport::Pause => {
+                if let Some(np) = self.now.as_mut() {
+                    np.playing = false;
+                }
+                if let Some(e) = self.external.as_mut() {
+                    e.paused = true;
+                }
+            }
+            _ => {}
         }
         vec![Effect::Click, Effect::Transport(t)]
     }
@@ -892,22 +1218,23 @@ impl Ui {
     fn go(&mut self, now: Time) -> Vec<Effect> {
         match self.current_item() {
             Some(Item::Source(s)) => {
-                // SETTINGS and N.RADIO have their own zones on the arc; any other source shows
-                // N.MUSIC's.
-                let settings = s == "SETTINGS";
-                let radio = s == self.radio_source;
+                // SETTINGS, N.RADIO and A.AUX have their own zones on the arc; any other source
+                // shows N.MUSIC's.
+                let set = if s == "SETTINGS" {
+                    ZoneSet::Settings
+                } else if s == self.radio_source {
+                    ZoneSet::Radio
+                } else if s == "A.AUX" {
+                    ZoneSet::Aux
+                } else {
+                    ZoneSet::Music
+                };
+                let was_none = std::mem::replace(&mut self.no_source, false);
                 let mut fx = vec![];
-                if settings != self.in_settings() || (!settings && radio != self.in_radio()) {
-                    let hidden = settings && self.take_settings_combo(now);
-                    let zones = if settings {
-                        settings_zones(hidden)
-                    } else if radio {
-                        n_radio_zones()
-                    } else {
-                        n_music_zones()
-                    };
-                    self.swap_zones(zones, s, now);
-                    if settings {
+                if was_none || set != self.zone_set() {
+                    let hidden = set == ZoneSet::Settings && self.take_settings_combo(now);
+                    self.swap_zones(Self::zones_of(set, hidden), s, now);
+                    if set == ZoneSet::Settings {
                         fx.extend(self.settings_opened(hidden));
                     }
                 }
@@ -915,21 +1242,18 @@ impl Ui {
                 fx
             }
             Some(item @ (Item::Track(_) | Item::Album(_) | Item::Artist(_))) => {
+                // GO on a track queues that track alone (stock, C2); an album or artist all of it
                 let Some(uri) = self.uri_of(item).map(str::to_owned) else { return vec![] };
-                let container = self.level().and_then(|l| l.container.clone());
-                let req = match (item, container) {
-                    (Item::Track(_), Some(album)) => PlayRequest { uri: album, start: Some(uri) },
-                    _ => PlayRequest { uri, start: None },
-                };
+                let req = PlayRequest { uri, start: None };
                 // Show it at once; Music Assistant's own report replaces this when it comes.
                 self.now = self.guess_now_playing(item);
                 self.idle.set_playing(true);
                 vec![Effect::Play(req)]
             }
             // GO on a genre, country or language opens it, as LEFT does
-            Some(item @ Item::RadioGroup(..)) => {
+            Some(Item::RadioGroup(..)) => {
                 let z = self.zone_index();
-                match self.drill(item) {
+                match self.drill_current() {
                     Some(level) => {
                         self.stacks[z].push(level);
                         vec![Effect::Click]
@@ -938,19 +1262,21 @@ impl Ui {
                 }
             }
             Some(Item::Station(i)) => {
-                let Some(st) = self.radio_dir.stations.get(i as usize) else { return vec![] };
-                let pick = StationPick { name: st.name.to_string(), uri: st.uri(), url: st.url.to_string() };
-                self.now = Some(NowPlaying {
-                    title: pick.name.clone(),
-                    artist: format!("N.RADIO · {}", st.country),
-                    playing: true,
-                    ..Default::default()
-                });
-                self.idle.set_playing(true);
+                let Some(pick) = self.station_pick(i) else { return vec![] };
+                // LEFT and RIGHT on now-playing step through this list (C7)
+                if let Some(l) = self.level() {
+                    let list: Vec<u32> =
+                        l.items.iter().filter_map(|it| if let Item::Station(s) = it { Some(*s) } else { None }).collect();
+                    let at = list.iter().position(|s| *s == i).unwrap_or(0);
+                    self.radio_list = Some((list, at));
+                }
+                self.now_playing_station(i);
                 vec![Effect::Click, Effect::PlayStation(pick)]
             }
-            Some(Item::Preset(i)) => {
-                let Some((n, name)) = self.presets.get(i).cloned() else { return vec![] };
+            Some(Item::Slot(n)) => {
+                // an empty slot does nothing
+                let Some((_, name)) = self.presets.iter().find(|(p, _)| *p == n).cloned() else { return vec![] };
+                self.radio_list = None;
                 // Shown at once; Music Assistant's report replaces it when the stream starts.
                 self.now = Some(NowPlaying { title: name, artist: format!("N.RADIO {n}"), playing: true, ..Default::default() });
                 self.idle.set_playing(true);
@@ -960,6 +1286,7 @@ impl Ui {
                 if let Some(e) = self.queue.get(q) {
                     let np = NowPlaying {
                         title: e.title.clone(),
+                        number: e.number,
                         artist: e.artist.clone(),
                         uri: e.uri.clone(),
                         cover: e.cover,
@@ -968,8 +1295,10 @@ impl Ui {
                     };
                     self.now = Some(np);
                 }
+                // jumps there without changing the queue (stock)
+                self.queue_current = Some(q);
                 self.idle.set_playing(true);
-                vec![Effect::PlayQueueIndex(q)]
+                vec![Effect::PlayQueueIndex(self.queue_first + q)]
             }
             _ => vec![],
         }
@@ -1024,7 +1353,7 @@ impl Ui {
         if moving {
             return soon;
         }
-        // The beam dims a second after it stops, while the arc is showing.
+        // The beam dims as it stops, while the arc is showing.
         let glow =
             if self.zones[self.zone_index()].kind == ViewKind::NowPlaying { None } else { self.beam_glow.next_change(next) };
         let volume_end = self.volume_shown_until + VOLUME_FADE;
@@ -1124,7 +1453,8 @@ impl Ui {
                 level.scroll = pos as f32;
                 if depth + 1 < path.len() {
                     let item = level.items[pos];
-                    match self.drill(item) {
+                    let drilled = self.drill(item, &self.stacks[z][depth]);
+                    match drilled {
                         Some(next) => self.stacks[z].push(next),
                         None => break,
                     }
@@ -1180,9 +1510,11 @@ impl Ui {
         self.now.as_ref()
     }
 
-    /// The play queue as Music Assistant has it.
-    pub fn set_queue(&mut self, queue: Vec<QueueEntry>) {
-        self.queue = queue;
+    /// The play queue as Music Assistant has it: all of it, the tracks played included.
+    pub fn set_queue(&mut self, queue: Queue) {
+        self.queue = queue.entries;
+        self.queue_first = queue.first;
+        self.queue_current = queue.current;
         self.refresh_queue();
     }
 
@@ -1218,6 +1550,7 @@ impl Ui {
         let mut np = NowPlaying { playing: true, ..Default::default() };
         if let Some(t) = track {
             np.title = lib.tracks[t].title.clone();
+            np.number = lib.tracks[t].number;
             np.artist = lib.tracks[t].artist.clone();
             np.uri = Some(lib.tracks[t].uri.clone());
             np.cover = lib.tracks[t].cover;
@@ -1250,6 +1583,7 @@ impl Ui {
             .into_iter()
             .map(|t| QueueEntry {
                 title: lib.tracks[t].title.clone(),
+                number: lib.tracks[t].number,
                 artist: lib.tracks[t].artist.clone(),
                 uri: Some(lib.tracks[t].uri.clone()),
                 cover: lib.tracks[t].cover,
@@ -1286,8 +1620,8 @@ impl Ui {
         }
         // the beam, as SelectorBeamControl_Update does it
         let target = arc::angle(self.pointer);
-        let moving = self.beam != target;
         self.beam = arc::ease(self.beam, target, dt);
+        let moving = (self.beam - target).abs() > arc::SETTLED;
         self.beam_glow.step(moving, now, dt);
         if self.switch.is_some_and(|sw| now >= sw.start + FADE_OUT + FADE_BLACK + FADE_IN) {
             self.switch = None;
@@ -1416,8 +1750,10 @@ mod tests {
         Duration::from_millis(n)
     }
 
+    /// The UI with N.MUSIC picked (out of the after-boot no-source state), pointer at `pointer`.
     fn ui_at(pointer: u8) -> Ui {
         let mut ui = Ui::new(Library::generate());
+        ui.no_source = false;
         ui.input(Input::Pointer(pointer), ms(0));
         ui
     }
@@ -1448,8 +1784,8 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(texts.contains(&"AIRPLAY · Tore's iPhone · PAUSED"), "{texts:?}");
-        assert!(texts.contains(&"All of Me"), "{texts:?}");
+        assert!(texts.contains(&"AIRPLAY · Tore's iPhone"), "{texts:?}");
+        assert!(texts.contains(&"PAUSE"), "paused, PAUSE takes the title's place: {texts:?}");
         assert!(texts.contains(&"Django Reinhardt / Legendary Recordings"), "{texts:?}");
         let drawn = |s: &Scene| s.items.iter().any(|p| matches!(p, render::Primitive::Image(d) if Arc::ptr_eq(&d.image, &cover)));
         assert!(drawn(&scene));
@@ -1556,23 +1892,54 @@ mod tests {
         assert!(matches!(fx[..], [Effect::Enqueue(ref u)] if u.len() == 1));
         ui.input(Input::Pointer(30), ms(1100));
         assert_eq!(ui.zone().name, "QUEUE");
-        assert_eq!(ui.level().unwrap().items.len(), 1);
+        assert_eq!(ui.level().unwrap().items.len(), 2, "PREVIOUS QUEUE and the track");
     }
 
+    /// C2: GO on a track queues that track alone, not the album from it.
     #[test]
-    fn go_on_a_track_in_an_album_plays_the_album_from_it() {
+    fn go_on_a_track_in_an_album_plays_only_that_track() {
         let mut ui = ui_at(70); // ALBUMS
-        ui.input(Input::Pressed(Button::Left), ms(1)); // album -> its tracks
+        ui.input(Input::Pressed(Button::Left), ms(1)); // album -> the track list, at its tracks
         ui.input(Input::MenuWheel(STEP), ms(2)); // the second track
         ui.input(Input::Pressed(Button::Go), ms(3));
         let fx = ui.input(Input::Released(Button::Go), ms(4));
         let lib = Library::generate();
         let album = &lib.albums[lib.albums_in_order()[0]];
         let track = &lib.tracks[album.tracks[1]];
-        assert_eq!(fx, vec![Effect::Play(PlayRequest { uri: album.uri.clone(), start: Some(track.uri.clone()) })]);
+        assert_eq!(fx, vec![Effect::Play(PlayRequest { uri: track.uri.clone(), start: None })]);
         // shown at once, before Music Assistant reports it
         assert_eq!(ui.now_playing().unwrap().title, track.title);
         assert!(ui.is_playing(Item::Track(album.tracks[1])));
+    }
+
+    /// C2: LEFT on an artist opens the whole album list at that artist's albums, LEFT on an
+    /// album the whole track list at its tracks, numbered; TITLES has no numbers.
+    #[test]
+    fn left_opens_the_whole_list_at_the_item() {
+        let lib = Library::generate();
+        let mut ui = ui_at(76); // ARTISTS
+        ui.input(Input::MenuWheel(3 * STEP), ms(1));
+        let Some(Item::Artist(a)) = ui.current_item() else { panic!() };
+        ui.input(Input::Pressed(Button::Left), ms(2));
+        let l = ui.level().unwrap();
+        assert_eq!(l.items.len(), lib.albums.len(), "not filtered");
+        assert_eq!(ui.current_item(), Some(Item::Album(lib.artists[a].albums[0])));
+        ui.input(Input::Pressed(Button::Left), ms(3));
+        let l = ui.level().unwrap();
+        assert_eq!(l.items.len(), lib.tracks.len(), "not filtered");
+        let first = lib.albums[lib.artists[a].albums[0]].tracks[0];
+        assert_eq!(ui.current_item(), Some(Item::Track(first)));
+        assert_eq!(ui.row_label(l, Item::Track(first)), format!("1 - {}", lib.tracks[first].title));
+        // RIGHT goes back to the album, then the artist
+        ui.input(Input::Pressed(Button::Right), ms(4));
+        assert_eq!(ui.current_item(), Some(Item::Album(lib.artists[a].albums[0])));
+        ui.input(Input::Pressed(Button::Right), ms(5));
+        assert_eq!(ui.current_item(), Some(Item::Artist(a)));
+        // TITLES: no numbers
+        ui.input(Input::Pointer(62), ms(6));
+        let l = ui.level().unwrap();
+        let t = ui.current_item().unwrap();
+        assert_eq!(ui.row_label(l, t), ui.label(t));
     }
 
     #[test]
@@ -1608,14 +1975,28 @@ mod tests {
         assert_eq!(ui.now_playing().unwrap().cover, lib.albums[order[5]].cover);
     }
 
+    /// QUEUE as captured (C5): PREVIOUS QUEUE, then the whole queue with the played tracks,
+    /// the current one marked; GO jumps without changing it.
     #[test]
-    fn the_queue_comes_from_music_assistant_and_go_jumps_in_it() {
-        let mut ui = ui_at(30); // QUEUE
-        let e = |t: &str| QueueEntry { title: t.into(), uri: Some(format!("x://{t}")), ..Default::default() };
-        ui.set_queue(vec![e("one"), e("two"), e("three")]);
-        ui.input(Input::MenuWheel(2 * STEP), ms(1));
-        ui.input(Input::Pressed(Button::Go), ms(2));
-        assert_eq!(ui.input(Input::Released(Button::Go), ms(3)), vec![Effect::PlayQueueIndex(2)]);
+    fn the_queue_shows_all_of_it_and_go_jumps_in_it() {
+        let mut ui = ui_at(5);
+        let e = |t: &str, n| QueueEntry { title: t.into(), number: Some(n), uri: Some(format!("x://{t}")), ..Default::default() };
+        ui.set_queue(Queue { entries: vec![e("One", 1), e("Two", 2), e("Three", 3)], first: 10, current: Some(1) });
+        ui.input(Input::Pointer(34), ms(1)); // QUEUE
+        assert_eq!(ui.zone().name, "QUEUE");
+        let l = ui.level().unwrap();
+        assert_eq!(l.items[0], Item::PreviousQueue);
+        assert_eq!(ui.label(l.items[0]), "PREVIOUS QUEUE");
+        assert_eq!(ui.current_item(), Some(Item::Queued(1)), "on the track playing");
+        assert_eq!(ui.label(Item::Queued(0)), "1 - One", "played tracks stay, numbered");
+        assert!(ui.is_playing(Item::Queued(1)));
+        ui.input(Input::MenuWheel(STEP), ms(2));
+        assert_eq!(go(&mut ui, 3), vec![Effect::PlayQueueIndex(12)], "MA's own index");
+        assert!(ui.is_playing(Item::Queued(2)));
+        // PREVIOUS QUEUE does nothing yet
+        ui.input(Input::MenuWheel(-3 * STEP), ms(1000));
+        assert_eq!(ui.current_item(), Some(Item::PreviousQueue));
+        assert_eq!(go(&mut ui, 1001), vec![]);
     }
 
     #[test]
@@ -1754,8 +2135,11 @@ mod tests {
         assert!(black < before, "content is gone while black ({before} -> {black})");
         let back = texts(&ui.scene(ms(1500)));
         assert!(back > black, "content is back after the fade ({black} -> {back})");
-        // nothing more until the beam dims, a second after it stopped
-        assert!(ui.next_frame(ms(1500)).is_some_and(|t| t >= ms(2000)));
+        // then nothing more once the beam has dimmed
+        for f in 0..20 {
+            ui.scene(ms(1500 + 17 * f));
+        }
+        assert_eq!(ui.next_frame(ms(1900)), None);
     }
 
     #[test]
@@ -1768,7 +2152,10 @@ mod tests {
         let due = ui.next_frame(ms(1445)).expect("one more frame");
         assert!(due <= ms(1445));
         ui.scene(ms(1445));
-        assert!(ui.next_frame(ms(1460)).is_some_and(|t| t >= ms(2000)), "only the beam's dimming is left");
+        for f in 1..20 {
+            ui.scene(ms(1445 + 17 * f));
+        }
+        assert_eq!(ui.next_frame(ms(1800)), None, "the beam's dimming was all that was left");
     }
 
     #[test]
@@ -1834,22 +2221,35 @@ mod tests {
         assert_eq!(ui.zone().name, "ARTISTS");
     }
 
-    /// N.RADIO picked in MODE: the arc shows its PRESETS, GO on one plays that number, and
-    /// N.MUSIC puts its own lists back.
+    /// N.RADIO picked in MODE: the arc shows the stock order, FAVOURITES holds the colour lists
+    /// and numbered slots (empty ones as a bare number), GO on a filled one plays that number,
+    /// and N.MUSIC puts its own lists back.
     #[test]
-    fn n_radio_shows_its_presets() {
+    fn n_radio_shows_its_favourites() {
         let mut ui = ui_at(92); // MODE
         ui.set_radio_presets(vec![(1, "BBC World Service".into()), (8, "Deutschlandfunk".into())]);
         ui.input(Input::MenuWheel(STEP), ms(1)); // N.RADIO
         ui.input(Input::Pressed(Button::Go), ms(2));
         assert_eq!(ui.input(Input::Released(Button::Go), ms(3)), vec![Effect::SelectSource("N.RADIO")]);
         assert!(ui.in_radio());
-        let presets = n_radio_zones().iter().position(|z| z.root == Root::Presets).unwrap();
-        ui.input(Input::Pointer(zone_pointer(&n_radio_zones(), presets)), ms(10_000));
-        assert_eq!(ui.zone().name, "PRESETS");
-        assert_eq!(ui.label(ui.current_item().unwrap()), "1  BBC World Service");
-        ui.input(Input::MenuWheel(STEP), ms(10_010));
-        ui.input(Input::Pressed(Button::Go), ms(10_020));
+        let top_first: Vec<&str> = ui.labelled_zones().into_iter().rev().map(|z| ui.zones[z].name).collect();
+        assert_eq!(top_first, ["MODE", "GENRES", "LANGUAGES", "COUNTRIES", "NAMES", "FAVOURITES"]);
+        // the stock's pointer ranges (C6)
+        for (p, name) in [(33u8, "FAVOURITES"), (48, "NAMES"), (58, "COUNTRIES"), (69, "LANGUAGES"), (79, "GENRES"), (90, "MODE")]
+        {
+            assert_eq!(ui.zone_at(p), ui.zones.iter().position(|z| z.name == name).unwrap(), "pointer {p}");
+        }
+        let favs = n_radio_zones().iter().position(|z| z.root == Root::RadioFavourites).unwrap();
+        ui.input(Input::Pointer(zone_pointer(&n_radio_zones(), favs)), ms(10_000));
+        assert_eq!(ui.zone().name, "FAVOURITES");
+        let labels: Vec<String> = ui.level().unwrap().items.iter().map(|i| ui.label(*i)).collect();
+        assert_eq!(labels[..6], ["RED", "GREEN", "YELLOW", "BLUE", "01 BBC World Service", "02"]);
+        assert_eq!(labels[11], "08 Deutschlandfunk");
+        assert_eq!(labels.len(), 4 + MIN_SLOTS as usize);
+        ui.input(Input::MenuWheel(5 * STEP), ms(10_010)); // slot 02, empty
+        assert_eq!(go(&mut ui, 10_015), vec![]);
+        ui.input(Input::MenuWheel(6 * STEP), ms(10_020)); // slot 08
+        ui.input(Input::Pressed(Button::Go), ms(10_025));
         assert_eq!(ui.input(Input::Released(Button::Go), ms(10_030)), vec![Effect::Click, Effect::PlayPreset(8)]);
         assert_eq!(ui.now_playing().unwrap().title, "Deutschlandfunk");
         assert!(!ui.scene(ms(11_000)).items.is_empty());
@@ -1913,6 +2313,129 @@ mod tests {
         assert_eq!(ui.zone().name, "NAMES");
         assert_eq!(ui.label(ui.current_item().unwrap()), "Bayern 3");
         assert!(!ui.scene(ms(21_000)).items.is_empty());
+    }
+
+    /// C6: long GO on a station opens ADD TO with the slots, on 01; the release puts the station
+    /// in the slot under the cursor.
+    #[test]
+    fn long_go_on_a_station_adds_it_to_a_favourite_slot() {
+        let mut ui = ui_at(92);
+        ui.set_radio_directory(directory());
+        ui.set_radio_presets(vec![(1, "BBC World Service".into())]);
+        ui.input(Input::MenuWheel(STEP), ms(1)); // N.RADIO
+        go(&mut ui, 2);
+        let zones = n_radio_zones();
+        let names = zones.iter().position(|z| z.root == Root::RadioNames).unwrap();
+        ui.input(Input::Pointer(zone_pointer(&zones, names)), ms(10_000));
+        assert_eq!(ui.label(ui.current_item().unwrap()), "Bayern 3");
+        ui.input(Input::Pressed(Button::Go), ms(10_010));
+        assert_eq!(ui.input(Input::LongPress(Button::Go), ms(11_000)), vec![Effect::Click]);
+        assert_eq!(ui.context, Some(0), "opens on 01");
+        assert_eq!(ui.context_entries()[..2], ["01 BBC World Service", "02"]);
+        ui.input(Input::MenuWheel(STEP), ms(11_100)); // 02
+        let fx = ui.input(Input::Released(Button::Go), ms(11_200));
+        assert!(matches!(&fx[..], [Effect::SetFavourite { number: 2, station }] if station.name == "Bayern 3"), "{fx:?}");
+        assert_eq!(ui.slot_label(2), "02 Bayern 3", "shown at once");
+        assert!(ui.context.is_none());
+        // a long GO on 01 replaces it
+        ui.input(Input::Pressed(Button::Go), ms(12_000));
+        ui.input(Input::LongPress(Button::Go), ms(13_000));
+        let fx = ui.input(Input::Released(Button::Go), ms(13_100));
+        assert!(matches!(&fx[..], [Effect::SetFavourite { number: 1, .. }]), "{fx:?}");
+    }
+
+    /// C7: LEFT and RIGHT on N.RADIO's now-playing step through the list the station came
+    /// from; after a favourite, the core steps (as the Beo4's arrows do).
+    #[test]
+    fn n_radio_now_playing_steps_the_list_the_station_came_from() {
+        let mut ui = ui_at(92);
+        ui.set_radio_directory(directory());
+        ui.input(Input::MenuWheel(STEP), ms(1)); // N.RADIO
+        go(&mut ui, 2);
+        let zones = n_radio_zones();
+        let names = zones.iter().position(|z| z.root == Root::RadioNames).unwrap();
+        ui.input(Input::Pointer(zone_pointer(&zones, names)), ms(10_000));
+        go(&mut ui, 10_010); // Bayern 3
+        ui.input(Input::Pointer(5), ms(10_100)); // now-playing
+        let fx = ui.input(Input::Pressed(Button::Right), ms(10_200));
+        assert!(matches!(&fx[..], [Effect::Click, Effect::PlayStation(p)] if p.name == "Deutschlandfunk"), "{fx:?}");
+        assert_eq!(ui.now_playing().unwrap().title, "Deutschlandfunk");
+        let fx = ui.input(Input::Pressed(Button::Left), ms(10_300));
+        assert!(matches!(&fx[..], [Effect::Click, Effect::PlayStation(p)] if p.name == "Bayern 3"), "{fx:?}");
+        assert_eq!(ui.input(Input::Pressed(Button::Left), ms(10_400)), vec![], "the top of the list");
+        ui.radio_tuned_favourite();
+        assert_eq!(ui.input(Input::Pressed(Button::Right), ms(10_500)), vec![Effect::Click, Effect::Transport(Transport::Next)]);
+    }
+
+    /// C14: A.AUX shows only MODE on the arc, and its text-only now-playing ignores the keys.
+    #[test]
+    fn a_aux_has_only_mode_and_ignores_keys_on_now_playing() {
+        let mut ui = ui_at(92);
+        ui.input(Input::MenuWheel(2 * STEP), ms(1)); // A.AUX
+        assert_eq!(go(&mut ui, 2), vec![Effect::SelectSource("A.AUX")]);
+        ui.set_plain_source(Some("A.AUX"));
+        let names: Vec<&str> = ui.zones.iter().map(|z| z.name).collect();
+        assert_eq!(names, ["NOW PLAYING", "MODE", "NOW PLAYING"]);
+        ui.input(Input::Pointer(64), ms(10_000));
+        assert_eq!(ui.zone().name, "MODE");
+        ui.input(Input::Pointer(5), ms(10_100));
+        for b in [Button::Go, Button::Left, Button::Right] {
+            assert_eq!(ui.input(Input::Pressed(b), ms(10_200)), vec![]);
+            assert_eq!(ui.input(Input::LongPress(b), ms(11_000)), vec![]);
+            assert_eq!(ui.input(Input::Released(b), ms(11_100)), vec![]);
+        }
+        // the core follows a source picked elsewhere: still MODE alone while A.AUX is set
+        ui.show_source_zones(false, ms(12_000));
+        assert_eq!(ui.zones.len(), 3);
+        ui.set_plain_source(None);
+        ui.show_source_zones(false, ms(13_000));
+        assert!(ui.zones.iter().any(|z| z.name == "ARTISTS"));
+    }
+
+    /// After boot, before a source is picked (shots 0304-0312): the label follows the pointer
+    /// (one click per label), the view stays the MODE list, and GO there picks a source.
+    #[test]
+    fn before_a_source_is_picked_only_the_label_moves() {
+        let mut ui = Ui::new(Library::generate());
+        assert!(ui.no_source());
+        ui.input(Input::Pointer(76), ms(0));
+        assert_eq!(ui.zone().name, "MODE");
+        assert_eq!(ui.zones[ui.pointer_zone()].name, "ARTISTS");
+        assert_eq!(ui.input(Input::Pointer(70), ms(10)), vec![Effect::Click]);
+        assert_eq!(ui.zones[ui.pointer_zone()].name, "ALBUMS");
+        assert_eq!(ui.zone().name, "MODE");
+        assert!(ui.switch.is_none(), "no fade: the view did not change");
+        ui.input(Input::Pointer(5), ms(20));
+        assert_eq!(ui.zone().name, "MODE", "not now-playing either");
+        assert_eq!(ui.current_item(), Some(Item::Source("N.MUSIC")));
+        assert_eq!(go(&mut ui, 30), vec![Effect::SelectSource("N.MUSIC")]);
+        assert!(!ui.no_source());
+        assert_eq!(ui.zone().kind, ViewKind::NowPlaying);
+        // the room lets go: back to the state after boot
+        ui.set_now_playing(Some(NowPlaying { title: "x".into(), playing: true, ..Default::default() }));
+        ui.clear_source(ms(100));
+        assert!(ui.no_source() && ui.now_playing().is_none());
+        assert_eq!(ui.zone().name, "MODE");
+        // a source started elsewhere ends it too
+        ui.show_source_zones(true, ms(200));
+        assert!(!ui.no_source() && ui.in_radio());
+    }
+
+    /// C3 and C5: a long GO on now-playing pauses, and PAUSE takes the title's place; the
+    /// title carries the track number while playing.
+    #[test]
+    fn long_go_on_now_playing_pauses_and_shows_pause() {
+        let mut ui = ui_at(5);
+        ui.set_now_playing(Some(NowPlaying { title: "Fratres".into(), number: Some(3), playing: true, ..Default::default() }));
+        let has = |ui: &mut Ui, t: &str, at| {
+            ui.scene(ms(at)).items.iter().any(|p| matches!(p, render::Primitive::Text { text, .. } if text == t))
+        };
+        assert!(has(&mut ui, "3 - Fratres", 10_000));
+        ui.input(Input::Pressed(Button::Go), ms(10_010));
+        assert_eq!(ui.input(Input::LongPress(Button::Go), ms(11_000)), vec![Effect::Click, Effect::Transport(Transport::Pause)]);
+        assert_eq!(ui.input(Input::Released(Button::Go), ms(11_100)), vec![]);
+        assert!(has(&mut ui, "PAUSE", 11_200));
+        assert!(!has(&mut ui, "3 - Fratres", 11_300));
     }
 
     #[test]

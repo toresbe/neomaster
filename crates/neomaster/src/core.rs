@@ -341,6 +341,7 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
             // AirPlay: back to the sender over DACP (LEFT previous, RIGHT next, GO play/pause)
             return self.airplay_remote(match t {
                 PlayPause => airplay::remote::Command::PlayPause,
+                Pause => airplay::remote::Command::Pause,
                 Previous => airplay::remote::Command::Previous,
                 Next => airplay::remote::Command::Next,
             });
@@ -348,6 +349,7 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
         match (self.link.playing(), t) {
             (Some(LocalSource::NMusic), _) if self.music_enabled => self.music_send(match t {
                 PlayPause => MusicCmd::PlayPause,
+                Pause => MusicCmd::Pause,
                 Previous => MusicCmd::Previous,
                 Next => MusicCmd::Next,
             }),
@@ -668,6 +670,8 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
         }
         self.radio_playing = t.preset.number;
         self.radio_took_queue = true;
+        // a favourite now: LEFT and RIGHT on now-playing step the favourites
+        self.ui.radio_tuned_favourite();
         self.tap.emit("radio", || json!({ "preset": t.preset.number, "name": t.preset.name, "uri": t.preset.uri }));
         self.radio_out.send(RadioCmd::Play(t.preset));
         self.radio_save();
@@ -921,6 +925,12 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
                 Effect::PlayPreset(n) => {
                     info!("N.RADIO preset {n} picked on the panel");
                     self.radio_preset(n, now);
+                }
+                Effect::SetFavourite { number, station } => {
+                    info!("N.RADIO favourite {number:02} is now {} ({})", station.name, station.uri);
+                    self.tuner.presets_mut().set(radio::Preset::new(number, station.name, station.uri));
+                    self.radio_save();
+                    self.ui.set_radio_presets(radio_list(&self.tuner));
                 }
                 Effect::Standby => {
                     info!("standby");
@@ -1696,6 +1706,31 @@ mod tests {
         );
     }
 
+    /// ADD TO on the panel: the station becomes that favourite, the presets are saved, and
+    /// playing that number plays it.
+    #[test]
+    fn add_to_stores_a_station_as_a_favourite() {
+        let (scene_tx, _scene_rx) = render::mailbox::channel();
+        let (pc2_tx, _pc2_rx) = mpsc::unbounded_channel::<Pc2Cmd>();
+        let (radio_tx, mut radio_rx) = mpsc::unbounded_channel::<RadioCmd>();
+        let link = Link::new(link::Config::new(LinkRole::AudioMaster));
+        let mut core = Core::new(Ui::new(ui::fake::Library::generate()), NoPanel, NoAux, link, pc2_tx, scene_tx)
+            .with_tap(Tap::new())
+            .with_radio(radio::Tuner::new(presets()), radio_tx);
+        let t = Duration::from_secs(1);
+        core.event(Event::Pc2Connected, t);
+        let station = ui::StationPick { name: "SWR3".into(), uri: "radiobrowser://radio/x".into(), url: "http://swr3".into() };
+        core.effects(vec![Effect::SetFavourite { number: 5, station }], t);
+        let cmds: Vec<RadioCmd> = std::iter::from_fn(|| radio_rx.try_recv().ok()).collect();
+        assert!(
+            matches!(&cmds[..], [RadioCmd::Save(p)] if p.get(5).is_some_and(|p| p.name == "SWR3" && p.uri == "radiobrowser://radio/x")),
+            "{cmds:?}"
+        );
+        core.effects(vec![Effect::PlayPreset(5)], t);
+        let cmds: Vec<RadioCmd> = std::iter::from_fn(|| radio_rx.try_recv().ok()).collect();
+        assert!(cmds.iter().any(|c| matches!(c, RadioCmd::Play(p) if p.number == 5 && p.name == "SWR3")), "{cmds:?}");
+    }
+
     /// Run `events` through a core in `role` with the made-up library and N.MUSIC wired to a
     /// channel; return the Music Assistant commands it sent.
     async fn music_run(role: LinkRole, events: Vec<Event>) -> Vec<MusicCmd> {
@@ -1703,7 +1738,7 @@ mod tests {
         let (pc2_tx, _pc2_rx) = mpsc::unbounded_channel::<Pc2Cmd>();
         let (music_tx, mut music_rx) = mpsc::unbounded_channel::<MusicCmd>();
         let link = Link::new(link::Config::new(role));
-        let core = Core::new(Ui::new(ui::fake::Library::generate()), NoPanel, NoAux, link, pc2_tx, scene_tx)
+        let core = Core::new(Ui::new(ui::fake::Library::generate()).browsing(), NoPanel, NoAux, link, pc2_tx, scene_tx)
             .with_tap(Tap::new())
             .with_music(music_tx);
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
@@ -1882,7 +1917,7 @@ mod tests {
         let (music_tx, mut music_rx) = mpsc::unbounded_channel::<MusicCmd>();
         let (radio_tx, mut radio_rx) = mpsc::unbounded_channel::<RadioCmd>();
         let link = Link::new(link::Config::new(LinkRole::AudioMaster));
-        let core = Core::new(Ui::new(ui::fake::Library::generate()), NoPanel, NoAux, link, pc2_tx, scene_tx)
+        let core = Core::new(Ui::new(ui::fake::Library::generate()).browsing(), NoPanel, NoAux, link, pc2_tx, scene_tx)
             .with_tap(Tap::new())
             .with_music(music_tx)
             .with_radio(radio::Tuner::new(presets()), radio_tx);
