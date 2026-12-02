@@ -414,10 +414,18 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
                         });
                     }
                 }
+                let paused = np.as_ref().is_some_and(|n| !n.playing);
                 self.ui.set_now_playing(np);
-                // link rooms' displays follow the track while we distribute N.MUSIC
-                if let (true, Some(info), true) = (changed, info, self.music_playing) {
-                    let out = self.link.track_info(info, now);
+                // link rooms' displays follow the track while we distribute N.MUSIC, and its
+                // state (METADATA byte 3: 01 playing, 02 paused; stock, 2 Dec)
+                if self.music_playing {
+                    let out = match (changed, info) {
+                        (true, Some(info)) => {
+                            self.link.note_paused(paused);
+                            self.link.track_info(info, now)
+                        }
+                        _ => self.link.set_paused(paused, now),
+                    };
                     self.link_out(out, now);
                 }
             }
@@ -595,6 +603,8 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
                         x.paused = paused;
                     }
                     self.ui.set_playing(!paused);
+                    let out = self.link.set_paused(paused, now);
+                    self.link_out(out, now);
                 }
                 airplay::Event::Ended => {
                     info!("AirPlay: streaming ended; releasing the source");
@@ -809,6 +819,12 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
                     self.radio_tune(t);
                 }
                 AppEffect::SourceChannel { source, channel } => info!("{}: channel {channel}", link::display_name(source)),
+                // The room released us: the panel wakes with no source chosen, as after boot.
+                AppEffect::ClearSource => {
+                    info!("the room released our source; no source chosen now");
+                    self.ui.set_plain_source(None);
+                    // TODO(clear_source): self.ui.clear_source(now) once the panel UI has it
+                }
                 AppEffect::Standby => {
                     let fx = self.ui.blank(now);
                     self.effects(fx, now);
@@ -1761,8 +1777,8 @@ mod tests {
 
     /// Link source: GO asks the room for N.MUSIC (Beo4 key to the master) and plays only once
     /// the master connects us; a link room's SOURCE_CONTROL arrow steps the track. The room
-    /// releasing us keeps it playing, since the panel picked it (link.rs); when only a room
-    /// asked for N.MUSIC, it resumes the queue and the release pauses it.
+    /// releasing us pauses it, also when the panel picked it (stock, 2 Dec C15); when only a
+    /// room asked for N.MUSIC, it resumes the queue and the release pauses it.
     #[tokio::test]
     async fn link_source_plays_when_connected_and_takes_room_keys() {
         let connect = masterlink::Telegram::decode(&[
@@ -1790,7 +1806,10 @@ mod tests {
             Event::Debug(Inject::TelegramIn(release.clone())),
         ]);
         let cmds = music_run(LinkRole::SourceCenter, ev).await;
-        assert_eq!(cmds, vec![MusicCmd::Play(ui::PlayRequest { uri: first_album_uri(), start: None }), MusicCmd::Next]);
+        assert_eq!(
+            cmds,
+            vec![MusicCmd::Play(ui::PlayRequest { uri: first_album_uri(), start: None }), MusicCmd::Next, MusicCmd::Pause]
+        );
         let cmds = music_run(
             LinkRole::SourceCenter,
             vec![Event::Pc2Connected, Event::Debug(Inject::TelegramIn(connect)), Event::Debug(Inject::TelegramIn(release))],

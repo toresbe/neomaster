@@ -80,14 +80,27 @@ pub mod metadata {
         /// Bytes 1-2, big-endian: a 16-bit number from the player's record (field 0x185 * 4),
         /// most likely the track or preset number. TODO: confirm. 0001 in every capture.
         pub number: u16,
-        /// Byte 3: the player's state mapped by FUN_0425d5f0 (0->2, 1->1, 2->0, 3->3, 4->4),
-        /// i.e. onto SOURCE_STATUS activity values. 01 in every capture. TODO: confirm.
+        /// Byte 3: the player's state mapped by FUN_0425d5f0 (0->2, 1->1, 2->0, 3->3, 4->4).
+        /// Seen live (2 Dec 2026, N.MUSIC): [`STATE_PLAYING`] while playing, [`STATE_PAUSED`]
+        /// after STOP, back to 01 on PLAY.
         pub state: u8,
         /// Byte 5 (record field 0x209 * 4). TODO: meaning. 05 in every capture.
         pub byte5: u8,
         /// Bytes 8-13: three 16-bit numbers from the record (fields 0x186, 0x188, 0x187), in
         /// that order. TODO: meaning. 00ff 00ff 0001 in every capture.
         pub words: [u16; 3],
+    }
+
+    /// [`Header::state`] while the source plays
+    pub const STATE_PLAYING: u8 = 0x01;
+    /// [`Header::state`] while it is paused
+    pub const STATE_PAUSED: u8 = 0x02;
+
+    impl Header {
+        /// The captured header with the state byte for `paused`
+        pub fn with_paused(paused: bool) -> Self {
+            Header { state: if paused { STATE_PAUSED } else { STATE_PLAYING }, ..Header::default() }
+        }
     }
 
     impl Default for Header {
@@ -184,8 +197,15 @@ fn ansi(s: &str, max: usize) -> Vec<u8> {
 impl crate::SourceCenter {
     /// Broadcast DISPLAY_DATA and METADATA for `src` (see the module docs): call when a link room
     /// starts one of our sources and whenever its track changes.
-    pub fn send_track_info(&self, host: &mut dyn crate::Host, src: u8, display_name: &str, info: &TrackInfo) {
-        for t in telegrams(node::SOURCE_CENTER, src, display_name, &metadata::Header::default(), info) {
+    pub fn send_track_info(
+        &self,
+        host: &mut dyn crate::Host,
+        src: u8,
+        display_name: &str,
+        header: &metadata::Header,
+        info: &TrackInfo,
+    ) {
+        for t in telegrams(node::SOURCE_CENTER, src, display_name, header, info) {
             host.send_telegram(t);
         }
     }

@@ -246,7 +246,12 @@ fn replays_kitchen_join_and_all_standby() {
     // stop the player, blank the panel
     assert_eq!(
         h.app,
-        vec![AppEffect::SourceKey { source: LocalSource::NMusic, key: beo4::GO }, AppEffect::Stop, AppEffect::Standby]
+        vec![
+            AppEffect::SourceKey { source: LocalSource::NMusic, key: beo4::GO },
+            AppEffect::Stop,
+            AppEffect::ClearSource,
+            AppEffect::Standby
+        ]
     );
     assert!(!h.link.mixer().distributing_on_ml);
 }
@@ -263,9 +268,13 @@ fn replays_kitchen_source_changes() {
         vec![
             AppEffect::Play(LocalSource::NMusic),
             AppEffect::SourceKey { source: LocalSource::NMusic, key: beo4::GO },
-            AppEffect::Stop,                      // STANDBY_0 for N.MUSIC ...
+            AppEffect::Stop, // STANDBY_0 for N.MUSIC: released, as the stock UI ...
+            AppEffect::ClearSource,
+            AppEffect::Standby,
             AppEffect::Play(LocalSource::NRadio), // ... then SOURCE_CONNECT for N.RADIO
             AppEffect::Stop,
+            AppEffect::ClearSource,
+            AppEffect::Standby,
         ]
     );
 }
@@ -472,11 +481,18 @@ fn link_source_picks_by_beo4_key_and_plays_when_connected() {
     assert!(h.app.is_empty(), "nothing plays before the master connects us");
     h.incoming(&source_connect(0x7a));
     assert_eq!(h.app, vec![AppEffect::Play(LocalSource::NMusic)]);
-    // A.AUX rides on the N.MUSIC slot in this role: already on the link, so it switches now
+    // A.AUX rides on the N.MUSIC slot in this role: already on the link, so it switches now,
+    // with no Beo4 key (stock, 2 Dec C14), only N.MUSIC's "nothing known" track info
+    h.clear();
+    h.act(|l, now| l.select_source(LocalSource::AAux, now));
+    assert!(h.sent(true).is_empty(), "no key");
+    assert!(h.sim.telegrams().iter().any(|t| t.windows(9).any(|w| w == b"undefined")));
+    assert_eq!(h.app, vec![AppEffect::Play(LocalSource::AAux)]);
+    // with the room elsewhere (released us), A.AUX sends the N.MUSIC key (stock, C15)
+    h.incoming(&[0xc2, 0xc1, 0x01, 0x0a, 0x7a, 0x00, 0x00, 0x11, 0x00, 0x02]);
     h.clear();
     h.act(|l, now| l.select_source(LocalSource::AAux, now));
     assert_eq!(h.sent(true), vec![remote_key(beo4::N_MUSIC)]);
-    assert_eq!(h.app, vec![AppEffect::Play(LocalSource::AAux)]);
 }
 
 #[test]
@@ -485,7 +501,7 @@ fn short_standby_by_role() {
     h.clear();
     h.act(|l, now| l.standby(now));
     assert_eq!(h.sent(true), vec![remote_key(beo4::STANDBY)]);
-    assert_eq!(h.app, vec![AppEffect::Standby]);
+    assert_eq!(h.app, vec![AppEffect::ClearSource, AppEffect::Standby]);
 
     // audio master with a link room listening: speakers off, but the room keeps our source
     let mut h = Harness::audio_master();
