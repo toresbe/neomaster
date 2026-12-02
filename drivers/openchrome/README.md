@@ -204,8 +204,16 @@ Additions found on the box:
   Writing the command registers by MMIO while the fetcher runs locks the
   machine; a hung X server can at least be recovered over the network.
 - The ring stops with a STOP block when the screen closes.
-- `umsAccelInit` refuses to touch the engines if 0x41C says a killed X
-  server left the fetcher running. A reboot clears it.
+- `umsAccelInit` refuses to touch the engines if 0x41C bits 30:29 say a
+  killed X server left the fetcher running (0xc00e8000 paused in ring mode,
+  0x600e8000 stuck). A reboot clears it. Bit 31 alone, which a warm reboot
+  can leave behind, is harmless: X starts and the ring works.
+- A fetcher that paused before the jump at the end of the ring must be sent
+  to the jump again, never to the tail. The tail lies behind it, at the
+  start of the ring, and the fetcher would run off the end (it locked up
+  after many wraps until this was fixed). It is also left alone while the
+  read position shows the jump block, which it does for a while after
+  jumping.
 
 Developing this hard-locked the BM5 five times. The causes were pointing the
 fetcher at video memory instead of a bound aperture (twice), and an X server
