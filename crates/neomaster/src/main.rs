@@ -9,6 +9,7 @@ mod debug;
 mod host_temps;
 mod link;
 mod music;
+mod now_playing_art;
 mod panel_actor;
 mod pc2_actor;
 mod radio_actor;

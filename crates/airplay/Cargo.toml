@@ -10,5 +10,5 @@ license-file.workspace = true
 log.workspace = true
 base64 = "0.22"
 libc = "0.2"
-zune-jpeg = "0.4"
+jpeg.workspace = true
 fast_image_resize = "6"

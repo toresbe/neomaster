@@ -35,9 +35,9 @@ REV=$(git -C "$REPO" rev-parse --short HEAD)$(git -C "$REPO" diff --quiet HEAD |
 case $BUILD in
   docker)
     log "building $REV for i686 in docker"
-    image=neomaster-i686-build
+    image=neomaster-i686-build-2  # bump when the packages below change
     if ! docker image inspect $image >/dev/null 2>&1; then
-      printf 'FROM --platform=linux/386 rust:1-bookworm\nRUN apt-get update && apt-get install -y --no-install-recommends libasound2-dev pkg-config && rm -rf /var/lib/apt/lists/*\n' \
+      printf 'FROM --platform=linux/386 rust:1-bookworm\nRUN apt-get update && apt-get install -y --no-install-recommends libasound2-dev libturbojpeg0-dev pkg-config && rm -rf /var/lib/apt/lists/*\n' \
         | docker build --platform linux/386 -t $image -
     fi
     mkdir -p "$REPO/target/i686-docker"

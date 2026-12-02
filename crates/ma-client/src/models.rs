@@ -287,6 +287,17 @@ fn yes() -> bool {
     true
 }
 
+impl QueueItem {
+    /// The image proxy id of the item's cover: the queue item's own image, else its media
+    /// item's.
+    pub fn cover_proxy_id(&self) -> Option<String> {
+        self.image
+            .as_ref()
+            .and_then(|i| i.proxy_id.clone())
+            .or_else(|| self.media_item.as_ref().and_then(|mi| mi.cover()).and_then(|i| i.proxy_id.clone()))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, Default)]
 pub struct PlayerQueue {
     pub queue_id: String,
@@ -368,7 +379,7 @@ impl NowPlaying {
         if let Some(ci) = &q.current_item {
             np.title = ci.name.clone();
             np.duration = ci.duration;
-            np.cover_proxy_id = ci.image.as_ref().and_then(|i| i.proxy_id.clone());
+            np.cover_proxy_id = ci.cover_proxy_id();
             if let Some(mi) = &ci.media_item {
                 np.uri = mi.uri().map(str::to_owned);
                 if let MediaItem::Track(t) = mi {
@@ -378,9 +389,6 @@ impl NowPlaying {
                     np.album_uri = t.album.as_ref().map(|a| a.uri.clone()).filter(|u| !u.is_empty());
                 } else {
                     np.title = mi.name().to_owned();
-                }
-                if np.cover_proxy_id.is_none() {
-                    np.cover_proxy_id = mi.cover().and_then(|i| i.proxy_id.clone());
                 }
             }
         }

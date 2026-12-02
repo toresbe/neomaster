@@ -91,8 +91,8 @@ fn a_pipe_opened_mid_session_starts_one() {
 fn captured_cover_decodes() {
     let jpeg = include_bytes!("data/cover.jpg");
     let img = cover::decode_square(jpeg, 32).unwrap();
-    assert_eq!((img.width, img.height, img.data.len()), (32, 32, 32 * 32 * 3));
+    assert_eq!((img.width, img.height, img.data.len()), (32, 32, 32 * 32 * 4));
     // gradient from red (top) to blue (bottom)
-    let px = |y: usize| &img.data[(y * 32 + 16) * 3..][..3];
+    let px = |y: usize| &img.data[(y * 32 + 16) * 4..][..4];
     assert!(px(0)[0] > px(0)[2] && px(31)[2] > px(31)[0], "{:?} {:?}", px(0), px(31));
 }

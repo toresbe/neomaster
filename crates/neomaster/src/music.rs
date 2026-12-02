@@ -36,6 +36,7 @@ use tokio::sync::{mpsc, watch};
 use ui::{Cover, CoverSource, NowPlaying, PlayRequest, QueueEntry};
 
 use crate::core::Event;
+use crate::now_playing_art::{ArtLoader, Decode};
 
 /// What the core asks of Music Assistant.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -407,9 +408,6 @@ impl Skipper {
     }
 }
 
-/// A now-playing cover: its proxy id and the image.
-type CachedArt = (String, Arc<render::Image>);
-
 /// What the actor needs while it runs.
 struct Actor {
     client: Client,
@@ -426,11 +424,8 @@ struct Actor {
     /// How many items MA's queue holds.
     queue_len: i64,
     skipper: Skipper,
-    /// The cover fetched for now-playing (proxy id), so it is fetched once.
-    art_for: Option<String>,
-    /// ... and the image, once there: the next track of an album has the same cover.
-    art: Arc<std::sync::Mutex<Option<CachedArt>>>,
-    covers: Arc<library::covers::CoverCache>,
+    /// The large now-playing cover, and the next ones decoded ahead.
+    art: ArtLoader,
 }
 
 impl Actor {
@@ -485,32 +480,12 @@ impl Actor {
             playing: np.state == "playing",
         });
         self.send(MusicEvent::NowPlaying(ui_np));
-        let Some(proxy) = np.cover_proxy_id.clone() else { return };
-        if self.art_for.as_deref() == Some(proxy.as_str()) {
-            let cached = self.art.lock().unwrap().clone();
-            if let Some((p, image)) = cached.filter(|(p, _)| *p == proxy) {
-                debug!("N.MUSIC: now-playing cover {p} again");
-                self.send(MusicEvent::Art { uri: np.uri.clone(), image });
-            }
-            return;
+        if let Some(proxy) = &np.cover_proxy_id {
+            self.art.show(proxy, np.uri.clone());
         }
-        self.art_for = Some(proxy.clone());
-        let cache = self.art.clone();
-        let covers = self.covers.clone();
-        let events = self.events.clone();
-        let uri = np.uri.clone();
-        tokio::task::spawn_blocking(move || {
-            let img = covers.get(&proxy, NOW_PLAYING_SIZE).and_then(|j| library::covers::decode(&j));
-            match img {
-                Ok(rgb) => {
-                    let rgba = rgb.data.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect();
-                    let image = render::Image::new(rgb.width, rgb.height, rgba);
-                    *cache.lock().unwrap() = Some((proxy, image.clone()));
-                    let _ = events.send(Event::Music(MusicEvent::Art { uri, image }));
-                }
-                Err(e) => debug!("N.MUSIC: now-playing cover {proxy}: {e}"),
-            }
-        });
+        // The next track's cover, so that it shows the moment the track starts.
+        let next = q.next_item.as_ref().and_then(|i| i.cover_proxy_id());
+        self.art.prefetch(next.as_deref());
     }
 
     async fn refresh_queue_items(&self) {
@@ -522,6 +497,9 @@ impl Actor {
                 return;
             }
         };
+        // The covers of the tracks a NEXT or two away (the list starts at the current one).
+        let ahead: Vec<String> = items.iter().skip(1).take(2).filter_map(|i| i.cover_proxy_id()).collect();
+        self.art.prefetch(ahead.iter().map(String::as_str));
         let cfg = self.sync_cfg.clone();
         let entries = tokio::task::spawn_blocking(move || {
             let store = Store::open(cfg.db_path()).ok();
@@ -672,6 +650,16 @@ async fn find_queue(client: Client, client_id: String, found: mpsc::UnboundedSen
 }
 
 /// Run the actor until the core drops its command sender.
+/// Fetches (if need be) and decodes a now-playing cover, straight to the renderer's RGBA.
+fn now_playing_decoder(covers: Arc<library::covers::CoverCache>) -> Decode {
+    Box::new(move |proxy| {
+        covers
+            .get_decoded(proxy, NOW_PLAYING_SIZE, library::covers::decode_rgba)
+            .map(|img| render::Image::new(img.width, img.height, img.data))
+            .map_err(|e| e.to_string())
+    })
+}
+
 pub async fn run(
     cfg: MusicConfig,
     mut cmds: mpsc::UnboundedReceiver<MusicCmd>,
@@ -685,15 +673,13 @@ pub async fn run(
         client: client.clone(),
         cfg: cfg.clone(),
         sync_cfg: sync_cfg.clone(),
-        events,
+        events: events.clone(),
         queue: None,
         queue_watch,
         queue_offset: 0,
         queue_len: 0,
         skipper: Skipper::default(),
-        art_for: None,
-        art: Default::default(),
-        covers,
+        art: ArtLoader::spawn(events.clone(), now_playing_decoder(covers)),
     };
     // What is mirrored already, before MA answers.
     actor.reload_library().await;

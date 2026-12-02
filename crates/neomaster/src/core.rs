@@ -1272,7 +1272,7 @@ fn airplay_cover(
     }
     match airplay::cover::decode_square(data, ui::COVER_SIZE) {
         Ok(img) => {
-            let img = render::Image::new(img.width, img.height, rgb_to_rgba(&img.data));
+            let img = render::Image::new(img.width, img.height, img.data);
             *last = Some((data.to_vec(), img.clone()));
             Some(img)
         }
@@ -1282,10 +1282,6 @@ fn airplay_cover(
             None
         }
     }
-}
-
-fn rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
-    rgb.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect()
 }
 
 /// Start the AirPlay receiver (shairport-sync), reporting to the core. Cover art is decoded on

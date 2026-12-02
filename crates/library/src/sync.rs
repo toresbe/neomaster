@@ -265,7 +265,7 @@ impl Inner {
                 let cache = self.cache.clone();
                 tasks.push(tokio::task::spawn_blocking(move || {
                     let _p = permit;
-                    let r = cache.get(&id, SOURCE_SIZE).and_then(|j| covers::decode(&j)).map(|img| covers::average_rgb(&img));
+                    let r = cache.get_decoded(&id, SOURCE_SIZE, covers::average_rgb_of_jpeg);
                     (id, r)
                 }));
             }
