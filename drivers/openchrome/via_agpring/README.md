@@ -41,7 +41,7 @@ the module, the driver logs a warning and sends commands by MMIO.
 - Never start an X server while the fetcher is still in ring mode, for
   example after the X server using the ring was killed with SIGKILL. The
   engine's start-up register writes lock the machine. Patch 0016 checks
-  0x41C bits 31:29 and refuses with an error. A reboot clears it, and
+  0x41C bits 30:29 and refuses with an error. A reboot clears it, and
   `systemctl reboot` over SSH is enough.
 - A clean X exit stops the fetcher. `test/crpoke.c` shows the state:
   0x41C = 0x000e8000 when idle, 0xc00e8000 when paused in ring mode.

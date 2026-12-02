@@ -1,7 +1,7 @@
-From 79e69e6a2a0e7ea4c166a7b54ede97525240ee14 Mon Sep 17 00:00:00 2001
+From ffde3bcc7642ef4b5552ae35eab9bddffcaab6d7 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 2 Dec 2026 00:30:06 +0100
-Subject: [PATCH 16/17] EXA: command ring in AGP memory (Option "AGPRing",
+Subject: [PATCH 16/18] EXA: command ring in AGP memory (Option "AGPRing",
  via_agpring)
 
 Broken: without DRM every command went to the engines by MMIO, so the CPU
@@ -35,13 +35,13 @@ says a fetcher was left running (reboot clears it).
 Tested on the BM5: droptest exact for 1-250 back-to-back Adds including
 wraps, solidtest 56/56, xformtest unchanged (2D/3D ordering holds), over
 100k neomaster submissions without a stall. neomaster with blending:
-draw 10.4 -> 8.1 ms median, Xorg CPU 39% -> 24%, 57 fps (with 0017).
+draw 10.4 -> 7.9 ms median, Xorg CPU 39% -> 22%, 57 fps.
 ---
  src/via_driver.c |   9 ++
  src/via_driver.h |   3 +
- src/via_exa.c    | 364 +++++++++++++++++++++++++++++++++++++++++++++++
- src/via_ums.c    |  15 ++
- 4 files changed, 391 insertions(+)
+ src/via_exa.c    | 392 +++++++++++++++++++++++++++++++++++++++++++++++
+ src/via_ums.c    |  18 +++
+ 4 files changed, 422 insertions(+)
 
 diff --git a/src/via_driver.c b/src/via_driver.c
 index d8022a0..a6ef4d1 100644
@@ -106,7 +106,7 @@ index d54582b..5742d01 100644
  void viaFinishInitAccel(ScreenPtr);
  Bool viaOrder(CARD32 val, CARD32 * shift);
 diff --git a/src/via_exa.c b/src/via_exa.c
-index 08019dd..eaff5a9 100644
+index 08019dd..3c313ce 100644
 --- a/src/via_exa.c
 +++ b/src/via_exa.c
 @@ -38,6 +38,8 @@
@@ -118,7 +118,7 @@ index 08019dd..eaff5a9 100644
  
  #include "xf86fbman.h"
  #include "via_driver.h"
-@@ -99,10 +101,369 @@ viaSwitchEngine(ScrnInfoPtr pScrn, int engine)
+@@ -99,10 +101,397 @@ viaSwitchEngine(ScrnInfoPtr pScrn, int engine)
      }
  }
  
@@ -150,6 +150,8 @@ index 08019dd..eaff5a9 100644
 +    volatile CARD32 *lastPause;
 +    CARD32 diff;
 +    CARD32 tailHi, tailLo;      /* pause command of the current tail */
++    CARD32 jumpAt;              /* read position (+diff) while on the last jump block */
++    CARD32 jumpHi, jumpLo;      /* the last jump command */
 +    unsigned submits, restarts, pciFires, rescues;
 +} ring = { 0 };
 +
@@ -227,6 +229,27 @@ index 08019dd..eaff5a9 100644
 + * Never gives up: writing the command registers while the fetcher is still
 + * active locks up the whole machine, so a hung X server is the better outcome.
 + */
++static void ringKick(VIAPtr pVia, CARD32 hi, CARD32 lo);
++
++/*
++ * Send a fetcher that paused short of the tail on. Where it stopped decides how: still in
++ * the previous lap (before the jump at the end of the ring), it must be pointed at the jump
++ * again, never at the tail, which lies behind it at the start of the ring: it would run off
++ * the end instead of jumping (that locked it up). In this lap, at the tail. Not while it is
++ * on the jump block itself: the read position stays there for a while after a jump.
++ */
++static void
++ringRescue(VIAPtr pVia, CARD32 reader)
++{
++    if (reader + ring.diff == ring.jumpAt)
++        return;
++    if (reader + ring.diff - ring.bus >= ring.low)
++        ringKick(pVia, ring.jumpHi, ring.jumpLo);
++    else
++        ringKick(pVia, ring.tailHi, ring.tailLo);
++    ring.rescues++;
++}
++
 +/* Restart a paused fetcher towards pause command hi/lo by MMIO, then let it get going. */
 +static void
 +ringKick(VIAPtr pVia, CARD32 hi, CARD32 lo)
@@ -257,10 +280,8 @@ index 08019dd..eaff5a9 100644
 +            if (reader == want)
 +                return;
 +            /* Paused short of the tail: it read an old pause address before it was rewritten. */
-+            if (ringPaused(pVia) && VIAGETREG(RING_READER) == reader) {
-+                ringKick(pVia, ring.tailHi, ring.tailLo);
-+                ring.rescues++;
-+            }
++            if (ringPaused(pVia) && VIAGETREG(RING_READER) == reader)
++                ringRescue(pVia, reader);
 +        }
 +        /* Long waits are the GPU working through a frame: sleep rather than spin. */
 +        if (++n > 64)
@@ -315,12 +336,17 @@ index 08019dd..eaff5a9 100644
 +    want = ringBusOf(ring.lastPause) + 4 - ring.diff;
 +
 +    /*
-+     * If the regulator is paused anywhere but the new tail, it stopped at a pause
-+     * address it read before we rewrote it (it prefetches): send it on by MMIO.
++     * If the regulator already paused at the pause we just rewrote (the kernel driver's
++     * case), or anywhere else short of the new tail (it prefetches, so it can stop at an
++     * address it read before we rewrote it), send it on by MMIO.
 +     */
-+    if (ringPaused(pVia) && VIAGETREG(RING_READER) != want) {
-+        ringKick(pVia, hi, lo);
-+        ring.pciFires++;
++    if (ringPaused(pVia)) {
++        CARD32 reader = VIAGETREG(RING_READER);
++
++        if (reader != want) {
++            ringRescue(pVia, reader);
++            ring.pciFires++;
++        }
 +    }
 +}
 +
@@ -343,7 +369,9 @@ index 08019dd..eaff5a9 100644
 +    volatile CARD32 *lp;
 +
 +    ringWaitSpace(pScrn, 2 * RING_ALIGN);
-+    ringAlignCmd(HC_HAGPBpID_JUMP, &jhi, &jlo);
++    ring.jumpAt = ringBusOf(ringAlignCmd(HC_HAGPBpID_JUMP, &jhi, &jlo)) + 4;
++    ring.jumpHi = jhi;
++    ring.jumpLo = jlo;
 +    ring.low = 0;
 +    ringWaitSpace(pScrn, RING_ALIGN);
 +    ringDummyBlt();
@@ -488,7 +516,7 @@ index 08019dd..eaff5a9 100644
      CARD32 transSetting;
      CARD32 *endp = bp + cb->pos;
      unsigned loop = 0;
-@@ -661,6 +1022,8 @@ viaAccelSync(ScrnInfoPtr pScrn)
+@@ -661,6 +1050,8 @@ viaAccelSync(ScrnInfoPtr pScrn)
      VIAPtr pVia = VIAPTR(pScrn);
      int loop = 0;
  
@@ -497,7 +525,7 @@ index 08019dd..eaff5a9 100644
      mem_barrier();
  
      switch (pVia->Chipset) {
-@@ -1214,6 +1577,7 @@ viaExitAccel(ScreenPtr pScreen)
+@@ -1214,6 +1605,7 @@ viaExitAccel(ScreenPtr pScreen)
      VIAPtr pVia = VIAPTR(pScrn);
  
      viaAccelSync(pScrn);
@@ -506,19 +534,22 @@ index 08019dd..eaff5a9 100644
  
      if (pVia->useEXA) {
 diff --git a/src/via_ums.c b/src/via_ums.c
-index 7933e0b..b92b1af 100644
+index 7933e0b..dfe7b0a 100644
 --- a/src/via_ums.c
 +++ b/src/via_ums.c
-@@ -648,6 +648,20 @@ umsAccelInit(ScreenPtr pScreen)
+@@ -648,6 +648,23 @@ umsAccelInit(ScreenPtr pScreen)
      pVia->VQStart = pVia->vq_bo->offset;
      pVia->VQEnd = pVia->vq_bo->offset + pVia->vq_bo->size;
  
 +    /*
 +     * A command regulator left in ring mode (an X server using AGPRing was
 +     * killed) locks the machine as soon as the engine registers are written.
-+     * Bits 31:29 of 0x41C are clear after boot and after a clean shutdown.
++     * Bits 30:29 of 0x41C are clear after boot and after a clean shutdown
++     * (0x000e8000); 0xc00e8000 (paused in ring mode) and 0x600e8000 (stuck)
++     * both locked it. Bit 31 alone, which a warm reboot can leave behind,
++     * is harmless.
 +     */
-+    if (VIAGETREG(0x41C) & 0xE0000000) {
++    if (VIAGETREG(0x41C) & 0x60000000) {
 +        xf86DrvMsg(pScrn->scrnIndex, X_ERROR,
 +                   "The command regulator is still fetching a command ring "
 +                   "(0x41C = 0x%08x), left by an X server that didn't shut down. "
@@ -530,7 +561,7 @@ index 7933e0b..b92b1af 100644
      DEBUG(xf86DrvMsg(pScrn->scrnIndex, X_INFO,
                          "Initializing the 2D engine.\n"));
      viaInitialize2DEngine(pScrn);
-@@ -676,6 +690,7 @@ umsAccelInit(ScreenPtr pScreen)
+@@ -676,6 +693,7 @@ umsAccelInit(ScreenPtr pScreen)
      pVia->dBounce = NULL;
      pVia->scratchAddr = NULL;
  #endif /* HAVE_DRI */
