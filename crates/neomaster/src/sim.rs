@@ -6,6 +6,7 @@
 //! scene), and a small tokio runtime for the core.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -75,11 +76,32 @@ pub fn run(
     //
     // Presents are also spaced at least one panel refresh apart (render::pacing): while waiting,
     // newer scenes replace the one in hand.
+    // Page flipping (NEOMASTER_FLIP, on unless 0): frames go to the server with PresentPixmap
+    // and are shown at vertical blank, scanned out directly where the driver can flip.
+    // PresentCompleteNotify arrives on the input thread's event loop and comes back here.
+    let (complete_tx, complete_rx) = std_mpsc::channel::<u32>();
+    let flip = std::env::var_os("NEOMASTER_FLIP").is_none_or(|v| v != "0")
+        && match renderer.enable_flip() {
+            Ok(on) => on,
+            Err(e) => {
+                warn!("Present: {e}; copying frames instead");
+                false
+            }
+        };
+    info!("frames are {}", if flip { "page-flipped with Present (vsync)" } else { "copied to the window" });
     let render_thread = std::thread::Builder::new().name("render".into()).spawn(move || {
-        let mut pacer = render::pacing::Pacer::from_env();
         // NEOMASTER_BLEND=1: when a newer scene arrives while waiting for the refresh, show the
         // average of the two instead of only the newer one (smoother motion).
         let blend = std::env::var_os("NEOMASTER_BLEND").is_some_and(|v| v == "1");
+        // Flipping is paced by the display; then the pacer only spaces the two samples of a
+        // blended frame.
+        let mut pacer = if !flip {
+            render::pacing::Pacer::from_env()
+        } else if blend {
+            render::pacing::Pacer::new(render::pacing::PANEL_REFRESH / 2)
+        } else {
+            render::pacing::Pacer::new(std::time::Duration::ZERO)
+        };
         while let Some(((mut made, mut scene), mut replaced)) = scene_rx.recv() {
             let mut earlier = None;
             if let Some(due) = pacer.due(Instant::now()) {
@@ -91,19 +113,39 @@ pub fn run(
             }
             let start = Instant::now();
             pacer.presented(start);
-            let drawn = match earlier.filter(|_| blend) {
-                Some(e) => renderer.render_blend(&e, &scene),
-                None => renderer.render(&scene),
+            let earlier = earlier.filter(|_| blend);
+            let drawn = if flip {
+                renderer.flip_frame(earlier.as_ref(), &scene).map(Some)
+            } else {
+                match &earlier {
+                    Some(e) => renderer.render_blend(e, &scene),
+                    None => renderer.render(&scene),
+                }
+                .and_then(|()| renderer.sync())
+                .map(|()| None)
             };
-            if let Err(e) = drawn.and_then(|()| renderer.sync()) {
-                log::error!("render: {e}");
-                return;
+            let serial = match drawn {
+                Ok(s) => s,
+                Err(e) => {
+                    log::error!("render: {e}");
+                    return;
+                }
+            };
+            let submitted = Instant::now();
+            // The other flip buffer is on screen until this frame is: wait for the flip.
+            if let Some(serial) = serial {
+                while let Ok(done) = complete_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                    if done.wrapping_sub(serial) as i32 >= 0 {
+                        break;
+                    }
+                }
             }
             let done = Instant::now();
             crate::debug::Tap::global().emit("frame", || {
                 let mut v = json!({
                     "wait_us": (start - made).as_micros() as u64,
-                    "draw_us": (done - start).as_micros() as u64,
+                    "draw_us": (submitted - start).as_micros() as u64,
+                    "shown_us": (done - start).as_micros() as u64,
                     "replaced": replaced,
                     "damaged_px": renderer.take_damaged(),
                 });
@@ -124,7 +166,7 @@ pub fn run(
     let input_conn = conn.clone();
     let input_tx = event_tx.clone();
     std::thread::Builder::new().name("x11-input".into()).spawn(move || {
-        if let Err(e) = input_loop(&input_conn, window, wm_delete, &input_tx, panel, &invalidate) {
+        if let Err(e) = input_loop(&input_conn, window, wm_delete, &input_tx, panel, &invalidate, &complete_tx) {
             log::error!("x11 input: {e}");
         }
         let _ = input_tx.send(Event::Quit);
@@ -239,6 +281,7 @@ fn input_loop(
     tx: &mpsc::UnboundedSender<Event>,
     mut panel: SimPanel,
     invalidate: &AtomicBool,
+    complete: &std_mpsc::Sender<u32>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let keymap = Keymap::load(conn)?;
     let zones = ui::n_music_zones();
@@ -299,6 +342,12 @@ fn input_loop(
                 // The renderer only redraws what changed; an exposed window needs all of it.
                 invalidate.store(true, Ordering::Relaxed);
                 send(Event::Redraw)?
+            }
+            XEvent::PresentCompleteNotify(c) => {
+                if c.serial == 1 {
+                    info!("first frame presented by {:?} (Flip means page flipping works)", c.mode);
+                }
+                let _ = complete.send(c.serial);
             }
             XEvent::ClientMessage(m) if m.data.as_data32()[0] == wm_delete => return Ok(()),
             XEvent::Error(e) => warn!("X11 error: {e:?}"),
