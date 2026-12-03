@@ -1,0 +1,82 @@
+#!/bin/sh
+# neomaster image (tools/image): put a RAM overlay over the read-only squashfs root, and mount the
+# data partition at /data. Only acts when the kernel command line has nm.data=.
+#
+#   /                 overlay: the squashfs (lower) + tmpfs (upper); changes are gone at reboot
+#   /media/root-ro    the squashfs itself
+#   /data             partition 3, ext4: settings, keys, logs. Grown to fill the stick once.
+#
+# Only partitions of the USB stick are written. The BM5's internal disk is never touched here.
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case $1 in prereqs) prereqs; exit 0 ;; esac
+. /scripts/functions
+
+NMDATA=
+for x in $(cat /proc/cmdline); do
+  case $x in nm.data=*) NMDATA=${x#nm.data=} ;; esac
+done
+[ -n "$NMDATA" ] || exit 0
+
+say() { echo "neomaster: $*" > /dev/kmsg 2>/dev/null || echo "neomaster: $*"; }
+
+# ---- overlay root
+modprobe -q overlay
+mkdir -p /nm/ro /nm/rw
+mount -n -o move "${rootmnt}" /nm/ro || panic "neomaster: cannot move the root aside"
+mount -n -t tmpfs -o mode=0755,size=40% tmpfs /nm/rw
+mkdir -p /nm/rw/upper /nm/rw/work
+if ! mount -n -t overlay -o lowerdir=/nm/ro,upperdir=/nm/rw/upper,workdir=/nm/rw/work overlay "${rootmnt}"; then
+  say "overlay failed; booting with a read-only root"
+  mount -n -o move /nm/ro "${rootmnt}"
+  exit 0
+fi
+mount -n -o move /nm/ro "${rootmnt}/media/root-ro"
+mount -n -o move /nm/rw "${rootmnt}/media/root-rw"
+
+# ---- data partition
+DEV=$(resolve_device "$NMDATA")
+i=0
+while [ ! -b "$DEV" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); DEV=$(resolve_device "$NMDATA"); done
+if [ ! -b "$DEV" ]; then
+  say "no data partition ($NMDATA); settings will not be kept"
+  exit 0
+fi
+part=$(basename "$(readlink -f "$DEV")")
+disk=$(basename "$(readlink -f "/sys/class/block/$part/..")")
+num=$(cat "/sys/class/block/$part/partition")
+
+# Grow it to the end of the stick (first boot after writing the image). The gap is checked
+# first so the partition table is only written when there is something to gain.
+dsize=$(cat "/sys/class/block/$disk/size")
+pend=$(( $(cat "/sys/class/block/$part/start") + $(cat "/sys/class/block/$part/size") ))
+if [ $((dsize - pend)) -gt 65536 ]; then
+  say "growing /data to fill /dev/$disk"
+  if echo ", +" | sfdisk -q --no-reread --no-tell-kernel -N "$num" "/dev/$disk" \
+     && partx -u --nr "$num" "/dev/$disk"; then
+    e2fsck -f -y "$DEV" >/dev/null 2>&1
+    resize2fs "$DEV" >/dev/null 2>&1 || say "resize2fs failed"
+  else
+    say "could not grow the partition"
+  fi
+fi
+
+e2fsck -p "$DEV" >/dev/null 2>&1
+rc=$?
+[ $rc -ge 4 ] && { say "e2fsck found errors it could not fix ($rc); trying -y"; e2fsck -y "$DEV" >/dev/null 2>&1; }
+if ! mount -n -t ext4 -o noatime "$DEV" "${rootmnt}/data"; then
+  say "cannot mount $DEV; settings will not be kept"
+  exit 0
+fi
+D=${rootmnt}/data
+
+# A stable machine id (DHCP, the journal) kept on the stick.
+if [ ! -s "$D/machine-id" ]; then
+  tr -d '-' < /proc/sys/kernel/random/uuid > "$D/machine-id"
+fi
+cp "$D/machine-id" "${rootmnt}/etc/machine-id"
+
+# Persistent journal.
+mkdir -p "$D/log/journal" "${rootmnt}/var/log/journal"
+mount -n --bind "$D/log/journal" "${rootmnt}/var/log/journal"
+exit 0

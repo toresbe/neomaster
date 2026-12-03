@@ -1,0 +1,109 @@
+#!/bin/bash
+# Boot a neomaster image in QEMU (i386, as a USB stick) and check that it comes up: systemd
+# reaches neomaster, the X server and neomaster stay up, and /data grows to fill the stick.
+# Takes a screenshot of the panel UI.
+#
+#   tools/image/qemu-test.sh IMAGE.img [--out DIR] [--timeout SECONDS] [--interactive]
+#
+# Works on a copy, enlarged to 2 GiB; the image itself is left alone. Needs qemu-system-i386,
+# mtools, python3. --interactive opens a QEMU window instead of checking (needs a display).
+set -euo pipefail
+IMG=${1:?usage: qemu-test.sh IMAGE.img [--out DIR] [--timeout SECONDS] [--interactive]}
+shift
+OUT=$(dirname "$IMG")/qemu-test
+TIMEOUT=900
+INTERACTIVE=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --out) OUT=$2; shift ;;
+    --timeout) TIMEOUT=$2; shift ;;
+    --interactive) INTERACTIVE=1 ;;
+    *) echo "unknown option $1"; exit 2 ;;
+  esac
+  shift
+done
+mkdir -p "$OUT"
+DISK=$OUT/stick.img
+SERIAL=$OUT/serial.log
+MON=$OUT/monitor.sock
+cp --sparse=always "$IMG" "$DISK"
+truncate -s 2G "$DISK"
+
+# A boot entry that logs everything to the serial port, in place of the quiet default.
+export MTOOLS_SKIP_CHECK=1
+mcopy -n -i "$DISK@@1M" ::/boot/grub/grub.cfg "$OUT/grub.cfg.orig"
+cmd=$(grep -m1 '^ *linux ' "$OUT/grub.cfg.orig" | sed -e 's/^ *linux //' -e 's/ quiet//; s/ loglevel=[0-9]//; s/ console=[^ ]*//g')
+cat > "$OUT/grub.cfg" <<EOF
+set timeout=0
+serial --unit=0 --speed=115200
+terminal_output serial
+menuentry "neomaster (QEMU test)" {
+  linux $cmd console=tty1 console=ttyS0,115200 systemd.show_status=1 systemd.journald.forward_to_console=1
+  initrd /initrd.img
+}
+EOF
+mcopy -o -i "$DISK@@1M" "$OUT/grub.cfg" ::/boot/grub/grub.cfg
+echo "kernel command line: $cmd"
+
+QEMU=(qemu-system-i386 -m 1024 -smp 1 -vga std
+  -usb -device usb-ehci,id=ehci
+  -drive if=none,id=stick,format=raw,file="$DISK"
+  -device usb-storage,bus=ehci.0,drive=stick,bootindex=0
+  -nic user,model=e1000)
+[ -e /dev/kvm ] && [ -w /dev/kvm ] && QEMU+=(-accel kvm) || QEMU+=(-accel tcg)
+if [ -n "$INTERACTIVE" ]; then
+  exec "${QEMU[@]}" -serial stdio
+fi
+rm -f "$SERIAL" "$MON"
+"${QEMU[@]}" -display none -serial file:"$SERIAL" -monitor unix:"$MON",server,nowait &
+QPID=$!
+monitor() {
+  python3 - "$MON" "$1" <<'PY'
+import socket, sys, time
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.settimeout(5)
+time.sleep(0.3); s.recv(65536)
+s.sendall((sys.argv[2] + "\n").encode()); time.sleep(1.5)
+try: s.recv(65536)
+except Exception: pass
+PY
+}
+stop_qemu() { monitor quit 2>/dev/null || kill $QPID 2>/dev/null; wait $QPID 2>/dev/null || true; }
+trap 'kill $QPID 2>/dev/null || true' EXIT
+
+started=
+fail() { echo "FAIL: $*"; echo "---- serial log (last 120 lines)"; tail -120 "$SERIAL" | tr -d '\r'; stop_qemu; exit 1; }
+t0=$(date +%s)
+while :; do
+  sleep 5
+  kill -0 $QPID 2>/dev/null || fail "QEMU exited"
+  now=$(( $(date +%s) - t0 ))
+  grep -qa 'Kernel panic' "$SERIAL" && fail "kernel panic"
+  if [ -z "$started" ] && grep -qa 'Started.*neomaster.service\|Started neomaster' "$SERIAL"; then
+    started=$now
+    echo "neomaster started after ${now}s; watching it for 60 s"
+  fi
+  if [ -n "$started" ] && [ $((now - started)) -ge 60 ]; then break; fi
+  [ "$now" -lt "$TIMEOUT" ] || fail "neomaster did not start within ${TIMEOUT}s"
+done
+monitor "screendump $OUT/screen.png -f png" || true
+monitor "screendump $OUT/screen.ppm" || true
+stop_qemu
+trap - EXIT
+tr -d '\r' < "$SERIAL" > "$OUT/serial.txt"
+
+status=0
+check() { if grep -qaE "$2" "$OUT/serial.txt"; then echo "ok:   $1"; else echo "FAIL: $1"; status=1; fi; }
+check_not() { if grep -qaE "$2" "$OUT/serial.txt"; then echo "FAIL: $1"; grep -aE "$2" "$OUT/serial.txt" | head -5; status=1; else echo "ok:   $1"; fi; }
+check "overlay root and /data mounted" 'growing /data|EXT4-fs \(sd[a-z]3\): mounted'
+check "X server started" 'Started.*nm-xorg|Started X server for neomaster'
+check "neomaster started" 'Started.*neomaster'
+check_not "neomaster kept running" 'neomaster.service: (Main process exited|Failed with result)'
+check_not "X server kept running" 'nm-xorg.service: (Main process exited|Failed with result)'
+check_not "no failed units" '\[FAILED\]'
+echo "---- neomaster's log"
+grep -a 'neomaster\[' "$OUT/serial.txt" | head -40 || true
+# The data partition should now end at the end of the 2 GiB disk.
+end=$(sfdisk -d "$DISK" | awk -F'[=,]' '/stick.img3/ {print $2 + $4}')
+if [ "${end:-0}" -ge $((2 * 1024 * 1024 * 2 - 2048)) ]; then echo "ok:   /data grew to the end of the stick"; else echo "FAIL: /data did not grow (ends at sector ${end:-?})"; status=1; fi
+[ -s "$OUT/screen.png" ] && echo "screenshot: $OUT/screen.png"
+exit $status

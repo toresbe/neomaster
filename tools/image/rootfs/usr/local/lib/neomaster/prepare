@@ -1,0 +1,41 @@
+#!/bin/sh
+# nm-prepare.service: get things ready for neomaster.
+#
+# 1. The owner's neomaster.env from the stick's NEOMASTER partition (/boot), with Windows line
+#    endings removed, to /run/nm-prepare/owner.env.
+# 2. B&O's font and images: look through the NTFS partitions (the BM5's internal Windows disk)
+#    for BeoFont.ttf, mount that partition read-only at /mnt/bm5-win, and point neomaster at it.
+#    Nothing is ever written there: ntfs-3g with ro. The image ships none of B&O's files.
+mkdir -p /run/nm-prepare
+OUT=/run/nm-prepare
+
+if [ -f /boot/neomaster.env ]; then
+  tr -d '\r' < /boot/neomaster.env > $OUT/owner.env
+  chgrp neomaster $OUT/owner.env
+  chmod 640 $OUT/owner.env
+fi
+
+MNT=/mnt/bm5-win
+has_assets() {
+  for f in "$MNT/WINDOWS/Fonts/BeoFont.ttf" "$MNT/Windows/Fonts/BeoFont.ttf" \
+           "$MNT/Program Files/Bang & Olufsen/BeoMaster 5"; do
+    [ -e "$f" ] && return 0
+  done
+  return 1
+}
+if mountpoint -q $MNT; then
+  has_assets && echo "NEOMASTER_STOCK_ASSETS=$MNT" > $OUT/assets.env
+  exit 0
+fi
+for dev in $(blkid -o device -t TYPE=ntfs 2>/dev/null); do
+  if mount -t ntfs-3g -o ro,nosuid,nodev,noexec "$dev" $MNT 2>/dev/null; then
+    if has_assets; then
+      echo "stock UI assets on $dev (read-only at $MNT)"
+      echo "NEOMASTER_STOCK_ASSETS=$MNT" > $OUT/assets.env
+      exit 0
+    fi
+    umount $MNT
+  fi
+done
+echo "no stock UI assets found: neomaster uses its bundled font and images"
+exit 0

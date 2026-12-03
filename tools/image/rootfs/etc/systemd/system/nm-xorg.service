@@ -1,0 +1,15 @@
+# A bare X server for neomaster (no window manager, no login manager).
+[Unit]
+Description=X server for neomaster
+After=systemd-user-sessions.service systemd-udev-settle.service
+Conflicts=getty@tty7.service
+
+[Service]
+ExecStart=/usr/local/lib/neomaster/xorg
+Restart=on-failure
+RestartSec=3
+# Never SIGKILL the server. On the BM5, an X server killed while openchrome's AGP command ring
+# runs leaves the command regulator fetching, and the next server refuses to start until a reboot
+# (drivers/openchrome/via_agpring/README.md). A clean exit on SIGTERM stops the ring.
+TimeoutStopSec=30
+SendSIGKILL=no

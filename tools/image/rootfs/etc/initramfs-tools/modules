@@ -1,0 +1,4 @@
+# neomaster image: the root is a squashfs under an overlay; /data is ext4.
+squashfs
+overlay
+ext4

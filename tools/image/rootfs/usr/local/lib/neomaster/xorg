@@ -1,0 +1,28 @@
+#!/bin/sh
+# Start X for neomaster (nm-xorg.service). On the BeoMaster 5's VIA CX700 (PCI 1106:3157):
+# neomaster's openchrome configuration and the AGP command ring module. On anything else (QEMU,
+# another PC): Xorg's own autoconfiguration, which picks the modesetting driver.
+set -e
+mkdir -p /run/nm-xorg
+chmod 755 /run/nm-xorg
+(
+  umask 077
+  rm -f /run/nm-xorg/xauth
+  touch /run/nm-xorg/xauth
+  xauth -q -f /run/nm-xorg/xauth add :0 . "$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+)
+chown neomaster:neomaster /run/nm-xorg/xauth
+
+is_cx700() {
+  for d in /sys/bus/pci/devices/*; do
+    [ "$(cat "$d/vendor")" = 0x1106 ] && [ "$(cat "$d/device")" = 0x3157 ] && return 0
+  done
+  return 1
+}
+CONFIG=
+if is_cx700; then
+  modprobe via_agpring || echo "via_agpring did not load; openchrome sends commands by MMIO" >&2
+  CONFIG="-config /etc/X11/neomaster-bm5.conf"
+fi
+# shellcheck disable=SC2086
+exec /usr/lib/xorg/Xorg :0 vt7 -auth /run/nm-xorg/xauth -nolisten tcp -nocursor -s 0 -dpms -novtswitch $CONFIG
