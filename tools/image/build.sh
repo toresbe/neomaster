@@ -128,6 +128,9 @@ mkdir -p "$ROOT/etc/initramfs-tools/conf.d"
 echo RESUME=none > "$ROOT/etc/initramfs-tools/conf.d/resume"
 log "installing packages"
 in_chroot "$ROOT" apt-get install -y -q "${PKGS[@]}"
+# systemd-resolved just made /etc/resolv.conf a link into /run, which is empty in the chroot. Use
+# the host's resolver until the end of the build (the link is put back under "configuring").
+rm -f "$ROOT/etc/resolv.conf"; cp -L /etc/resolv.conf "$ROOT/etc/resolv.conf"
 KVER=$(basename "$(ls -d "$ROOT"/lib/modules/* | sort -V | tail -1)")
 echo "kernel $KVER"
 
