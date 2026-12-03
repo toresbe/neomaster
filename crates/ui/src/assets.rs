@@ -12,6 +12,11 @@ use std::sync::Arc;
 use log::{info, warn};
 use render::{Image, DEFAULT_FONT};
 
+/// BeoFont.ttf under a stock-assets root (the BM5's Windows disk, or a folder of copies).
+pub fn stock_font_path(root: &Path) -> Option<PathBuf> {
+    [root.join("WINDOWS/Fonts/BeoFont.ttf"), root.join("BeoFont.ttf")].into_iter().find(|p| p.is_file())
+}
+
 /// The environment variable naming where the stock files are.
 pub const STOCK_ASSETS_ENV: &str = "NEOMASTER_STOCK_ASSETS";
 
@@ -78,8 +83,7 @@ impl Assets {
         png("LargeCover.png", DEFAULTS, &mut a.cover_large);
         png("MediumCover.png", DEFAULTS, &mut a.cover_medium);
         png("SmallCover.png", DEFAULTS, &mut a.cover_small);
-        let font = [root.join("WINDOWS/Fonts/BeoFont.ttf"), root.join("BeoFont.ttf")].into_iter().find(|p| p.is_file());
-        if let Some(path) = font {
+        if let Some(path) = stock_font_path(root) {
             match std::fs::read(&path) {
                 Ok(bytes) if render::Font::from_bytes(&bytes).is_ok() => {
                     a.font = Arc::from(bytes);

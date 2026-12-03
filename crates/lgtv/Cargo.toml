@@ -1,0 +1,24 @@
+[package]
+name = "lgtv"
+description = "LG webOS TV control for neomaster: Wake-on-LAN and the SSAP websocket (pairing, launch, power)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish = false
+
+[dependencies]
+log.workspace = true
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
+# webOS serves SSAP over TLS with a self-signed certificate (port 3001); ring, as ureq already
+# pulls it in for the radio directory, so no aws-lc on i686.
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+ring = "0.17"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net", "test-util"] }

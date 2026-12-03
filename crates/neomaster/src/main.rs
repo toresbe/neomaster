@@ -16,6 +16,7 @@ mod radio_actor;
 mod settings_rt;
 mod sim;
 mod sim_pc2;
+mod tv_actor;
 
 use std::process::ExitCode;
 
@@ -155,6 +156,7 @@ fn headless(startup: Startup, debug_cfg: &debug::Config) -> Result<(), Box<dyn s
     let lib = if music.is_some() { ui::Library::empty() } else { ui::fake::Library::generate() };
     let ui = ui::Ui::new(lib);
     let link = Link::new(link::Config::from_settings(&startup.settings));
+    let tv = tv_actor::spawn(&rt, &startup.settings.tv, &startup.settings.music_assistant, ma_queue.clone());
     let (tuner, radio_tx) = radio_actor::spawn(&rt, &startup.settings.music_assistant, ma_queue, event_tx.clone());
     let aux_out = a_aux::loopback::Loopback::new(settings_rt::loopback_config(&startup.settings.aux));
     log::info!("Running headless as {role:?}; Ctrl-C to quit");
@@ -165,6 +167,10 @@ fn headless(startup: Startup, debug_cfg: &debug::Config) -> Result<(), Box<dyn s
     let core = startup.attach(&rt, Core::new(ui, NoPanel, aux_out, link, pc2, scene_tx), event_tx).with_radio(tuner, radio_tx);
     let core = match music {
         Some(m) => core.with_music(m),
+        None => core,
+    };
+    let core = match tv {
+        Some(t) => core.with_tv(t),
         None => core,
     };
     rt.block_on(core.with_airplay(airplay).run(event_rx));

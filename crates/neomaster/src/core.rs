@@ -23,6 +23,7 @@ use crate::link::{self, AppEffect, Link, Outputs, Pc2Cmd};
 use crate::music::{MusicCmd, MusicEvent, MusicOut, NoMusic};
 use crate::radio_actor::{NoRadio, RadioCmd, RadioOut};
 use crate::settings_rt::{self, SettingsOut};
+use crate::tv_actor::{NoTv, TvCmd, TvOut};
 
 /// Time since the core started.
 pub type Time = Duration;
@@ -200,6 +201,8 @@ pub struct Core<P: PanelOut, A: AuxOut, Q: Pc2Out> {
     radio_took_queue: bool,
     /// The N.RADIO directory, for the genre and country link rooms are told.
     radio_dir: Option<std::sync::Arc<radio::directory::Directory>>,
+    /// The TV that shows what N.MUSIC plays (the actor in [`crate::tv_actor`]).
+    tv_out: Box<dyn TvOut>,
 }
 
 impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
@@ -246,6 +249,7 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
             music_last: None,
             radio_took_queue: false,
             radio_dir: None,
+            tv_out: Box::new(NoTv),
         }
     }
 
@@ -262,6 +266,17 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
         self.music_out = Box::new(out);
         self.music_enabled = true;
         self
+    }
+
+    /// An LG TV as N.MUSIC's now-playing screen: where its commands go.
+    pub fn with_tv(mut self, out: impl TvOut + 'static) -> Self {
+        self.tv_out = Box::new(out);
+        self
+    }
+
+    fn tv_send(&mut self, cmd: TvCmd) {
+        self.tap.emit("tv_cmd", || json!({ "cmd": format!("{cmd:?}") }));
+        self.tv_out.send(cmd);
     }
 
     fn music_send(&mut self, cmd: MusicCmd) {
@@ -288,6 +303,7 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
     /// N.MUSIC became the playing source.
     fn music_started(&mut self) {
         self.music_playing = true;
+        self.tv_send(TvCmd::Show);
         let pending = self.music_pending.take();
         if std::mem::take(&mut self.music_external) && pending.is_none() {
             return;
@@ -308,7 +324,11 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
     fn music_released(&mut self, next: Option<LocalSource>) {
         self.music_pending = None;
         self.music_external = false;
-        if std::mem::take(&mut self.music_playing) && next != Some(LocalSource::NRadio) && self.music_enabled {
+        let was_playing = std::mem::take(&mut self.music_playing);
+        if was_playing {
+            self.tv_send(TvCmd::Hide);
+        }
+        if was_playing && next != Some(LocalSource::NRadio) && self.music_enabled {
             self.music_send(MusicCmd::Pause);
         }
     }
@@ -1700,6 +1720,32 @@ mod tests {
             core.effects(vec![Effect::SelectSource("N.MUSIC")], t);
             assert_eq!(core.ui.plain_source(), None, "{role:?}");
         }
+    }
+
+    /// The TV shows N.MUSIC while it is the source: once when it starts, handed back when
+    /// another source takes over or the system goes to standby. (As a link source, N.MUSIC
+    /// starts, and the TV with it, only when the room's master connects it.)
+    #[test]
+    fn the_tv_follows_n_music() {
+        let (scene_tx, _scene_rx) = render::mailbox::channel();
+        let (pc2_tx, _pc2_rx) = mpsc::unbounded_channel::<Pc2Cmd>();
+        let (tv_tx, mut tv_rx) = mpsc::unbounded_channel::<TvCmd>();
+        let link = Link::new(link::Config::new(LinkRole::AudioMaster));
+        let mut core = Core::new(Ui::new(ui::fake::Library::generate()), NoPanel, NoAux, link, pc2_tx, scene_tx)
+            .with_tap(Tap::new())
+            .with_tv(tv_tx);
+        let t = Duration::from_secs(1);
+        core.event(Event::Pc2Connected, t);
+        let mut drain = || std::iter::from_fn(|| tv_rx.try_recv().ok()).collect::<Vec<_>>();
+        core.effects(vec![Effect::SelectSource("A.AUX")], t);
+        assert_eq!(drain(), vec![], "not for another source");
+        core.effects(vec![Effect::SelectSource("N.MUSIC")], t);
+        assert_eq!(drain(), vec![TvCmd::Show]);
+        core.effects(vec![Effect::SelectSource("A.AUX")], t);
+        assert_eq!(drain(), vec![TvCmd::Hide]);
+        core.effects(vec![Effect::SelectSource("N.MUSIC")], t);
+        core.effects(vec![Effect::Standby], t);
+        assert_eq!(drain(), vec![TvCmd::Show, TvCmd::Hide], "standby hands it back");
     }
 
     /// A directory station picked on the panel: N.RADIO is selected and that station plays,

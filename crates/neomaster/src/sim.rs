@@ -259,6 +259,10 @@ pub fn run(
     info!("Masterlink role {role:?}, {device:?} PC2");
     let pc2 = crate::spawn_pc2(&rt, device, role, event_tx.clone());
     let link = Link::new(link::Config::from_settings(&startup.settings));
+    let tv = match wheel_lab {
+        true => None,
+        false => crate::tv_actor::spawn(&rt, &startup.settings.tv, &startup.settings.music_assistant, ma_queue.clone()),
+    };
     let (tuner, radio_tx) = crate::radio_actor::spawn(&rt, &startup.settings.music_assistant, ma_queue, event_tx.clone());
     let airplay: Box<dyn crate::core::AirPlayOut> = match wheel_lab {
         true => Box::new(crate::core::NoAirPlay),
@@ -276,6 +280,10 @@ pub fn run(
         startup.attach(&rt, Core::new(ui, panel, aux_out, link, pc2, scene_tx), event_tx.clone()).with_radio(tuner, radio_tx);
     let core = match music {
         Some(m) => core.with_music(m),
+        None => core,
+    };
+    let core = match tv {
+        Some(t) => core.with_tv(t),
         None => core,
     };
     rt.block_on(core.with_airplay(airplay).run(event_rx));

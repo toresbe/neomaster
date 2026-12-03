@@ -19,6 +19,7 @@ radio = { workspace = true, features = ["directory"] }
 ma-client.workspace = true
 library.workspace = true
 player.workspace = true
+lgtv.workspace = true
 log.workspace = true
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
