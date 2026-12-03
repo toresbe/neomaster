@@ -929,6 +929,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lgtv"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "log",
+ "ring",
+ "rustls",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1130,6 +1145,7 @@ dependencies = [
  "airplay",
  "bs5-panel",
  "env_logger",
+ "lgtv",
  "libc",
  "library",
  "log",
@@ -1965,6 +1981,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tokio-rustls"
+version = "0.26.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
+dependencies = [
+ "rustls",
+ "tokio",
 ]
 
 [[package]]

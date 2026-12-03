@@ -44,6 +44,7 @@ pub struct Settings {
     pub music_assistant: MusicAssistant,
     pub aux: Aux,
     pub link: Link,
+    pub tv: Tv,
 }
 
 impl Default for Settings {
@@ -58,6 +59,7 @@ impl Default for Settings {
             music_assistant: MusicAssistant::default(),
             aux: Aux::default(),
             link: Link::default(),
+            tv: Tv::default(),
         }
     }
 }
@@ -222,6 +224,44 @@ pub struct Link {
 impl Default for Link {
     fn default() -> Self {
         Link { room_master: node::VIDEO_MASTER, start_volume: 34, bass: -1, treble: 0, loudness: true }
+    }
+}
+
+/// An LG webOS TV as N.MUSIC's now-playing screen (`[tv]`; not in the stock menu). Empty
+/// `host` = off. See doc/lg-tv.md.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tv {
+    /// The TV's address, e.g. "192.168.42.108".
+    pub host: String,
+    /// Its MAC address, for Wake-on-LAN; empty = never wake it (show only when it is on).
+    pub mac: String,
+    /// Where the wake packet goes: "255.255.255.255" on the same subnet, or the TV subnet's
+    /// directed broadcast (e.g. "192.168.42.255") if the router forwards it.
+    pub wol_broadcast: String,
+    /// The now-playing app's id (tv/webos-nowplaying).
+    pub app_id: String,
+    /// Turn the TV on for N.MUSIC when it is off (else show only when it is already on).
+    pub wake: bool,
+    /// Seconds N.MUSIC must stay released before the TV is handed back, so a quick source
+    /// change does not flash the TV.
+    pub hide_delay_s: u16,
+    /// Where the pairing key and certificate pin are kept; empty = `$NEOMASTER_DATA_DIR`
+    /// (or the data directory) / lgtv.json.
+    pub pairing_file: String,
+}
+
+impl Default for Tv {
+    fn default() -> Self {
+        Tv {
+            host: String::new(),
+            mac: String::new(),
+            wol_broadcast: "255.255.255.255".into(),
+            app_id: "no.toresbe.neomaster.nowplaying".into(),
+            wake: true,
+            hide_delay_s: 5,
+            pairing_file: String::new(),
+        }
     }
 }
 

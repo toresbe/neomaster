@@ -1,0 +1,30 @@
+/* 1920x1080 web app on an OLED panel: black background, nothing large and static at full
+   brightness, and the whole layout drifts a few pixels every minute (app.js). */
+html, body { margin: 0; width: 1920px; height: 1080px; overflow: hidden; background: #000; color: #e8e8e8;
+  font-family: "LG Smart UI", "Helvetica Neue", Arial, sans-serif; cursor: none; }
+#backdrop { position: absolute; inset: -80px; background-size: cover; background-position: center;
+  filter: blur(70px) brightness(0.28) saturate(1.2); opacity: 0; transition: opacity 1.2s ease, background-image 1.2s ease; }
+#backdrop.on { opacity: 1; }
+#stage { position: absolute; left: 150px; top: 190px; width: 1620px; height: 700px; display: flex; align-items: center;
+  gap: 90px; transition: transform 4s ease, opacity 1.5s ease; }
+#stage.empty, #stage.asleep { opacity: 0; }
+#stage.paused { opacity: 0.45; }
+#cover-wrap { position: relative; flex: 0 0 700px; height: 700px; }
+#cover, #cover-none { position: absolute; inset: 0; width: 700px; height: 700px; border-radius: 4px; }
+#cover { z-index: 1; object-fit: cover; box-shadow: 0 30px 80px rgba(0,0,0,0.6); opacity: 0; transition: opacity 0.6s ease; }
+#cover.on { opacity: 1; }
+#cover-none { background: linear-gradient(135deg, #2a2a2a, #111); }
+#meta { flex: 1; min-width: 0; }
+#source { font-size: 26px; letter-spacing: 0.35em; color: #9a9a9a; margin-bottom: 36px; }
+h1, h2, h3 { margin: 0; font-weight: 300; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#title { font-size: 76px; line-height: 1.15; color: #f2f2f2; white-space: normal;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+#artist { font-size: 46px; margin-top: 18px; color: #c8c8c8; }
+#album { font-size: 36px; margin-top: 12px; color: #8c8c8c; }
+#progress { margin-top: 70px; display: grid; grid-template-columns: auto 1fr; font-size: 26px; color: #8c8c8c; row-gap: 14px; }
+#bar { grid-column: 1 / 3; height: 4px; background: rgba(255,255,255,0.15); border-radius: 2px; overflow: hidden; }
+#fill { height: 100%; width: 0; background: #d0d0d0; }
+#duration { justify-self: end; }
+#progress.none { visibility: hidden; }
+#state { margin-top: 30px; font-size: 26px; letter-spacing: 0.25em; color: #8c8c8c; min-height: 32px; }
+#status { position: absolute; right: 40px; bottom: 30px; font-size: 22px; color: #555; }

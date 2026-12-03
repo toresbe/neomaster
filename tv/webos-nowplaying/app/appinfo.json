@@ -1,0 +1,16 @@
+{
+  "id": "no.toresbe.neomaster.nowplaying",
+  "version": "0.1.0",
+  "vendor": "neomaster",
+  "type": "web",
+  "main": "index.html",
+  "title": "N.MUSIC",
+  "icon": "icon.png",
+  "largeIcon": "largeIcon.png",
+  "bgColor": "#000000",
+  "resolution": "1920x1080",
+  "handlesRelaunch": true,
+  "disableBackHistoryAPI": true,
+  "screenSaverProperties": { "preferredType": 3 },
+  "useGalleryMode": true
+}
