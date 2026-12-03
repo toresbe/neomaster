@@ -27,4 +27,5 @@ h1, h2, h3 { margin: 0; font-weight: 300; white-space: nowrap; overflow: hidden;
 #duration { justify-self: end; }
 #progress.none { visibility: hidden; }
 #state { margin-top: 30px; font-size: 26px; letter-spacing: 0.25em; color: #8c8c8c; min-height: 32px; }
+body.beofont { font-family: "BeoFont", "LG Smart UI", "Helvetica Neue", Arial, sans-serif; }
 #status { position: absolute; right: 40px; bottom: 30px; font-size: 22px; color: #555; }

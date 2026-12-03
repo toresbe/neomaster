@@ -246,6 +246,9 @@ pub struct Tv {
     /// Seconds N.MUSIC must stay released before the TV is handed back, so a quick source
     /// change does not flash the TV.
     pub hide_delay_s: u16,
+    /// The BM5 serves the stock BeoFont.ttf (from `$NEOMASTER_STOCK_ASSETS`) to the TV app on
+    /// this TCP port; 0 = don't, and the app uses the TV's own sans-serif.
+    pub font_port: u16,
     /// Where the pairing key and certificate pin are kept; empty = `$NEOMASTER_DATA_DIR`
     /// (or the data directory) / lgtv.json.
     pub pairing_file: String,
@@ -260,6 +263,7 @@ impl Default for Tv {
             app_id: "no.toresbe.neomaster.nowplaying".into(),
             wake: true,
             hide_delay_s: 5,
+            font_port: 8931,
             pairing_file: String::new(),
         }
     }

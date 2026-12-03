@@ -33,6 +33,13 @@ The app plays no audio, so the TV's audio return (TOSLINK to the BeoSystem 3) st
 the master's source never changes. Home Assistant has no automation on the TV turning on (checked
 2026-12-03), and the TV has no CEC link to the BeoSystem 3.
 
+### The BM5's font
+
+BeoFont.ttf is B&O's and is not in this repository or the IPK. The TV actor reads it from
+`$NEOMASTER_STOCK_ASSETS` (the BM5's Windows disk, as the panel does), serves it on
+`font_port` (8931; `GET /BeoFont.ttf`, nothing else), and passes its URL to the app as
+`font_url`. Without it the app uses the TV's sans-serif.
+
 ### OLED care
 
 The layout drifts by up to about 12 px every minute, the cover's blurred backdrop is dimmed, a
@@ -68,6 +75,7 @@ black. `appinfo.json` asks for the gallery-style screensaver (`screenSaverProper
    wake = true                          # false: show only when the TV is already on
    hide_delay_s = 5
    pairing_file = ""                    # default: <data dir>/lgtv.json
+   font_port = 8931                     # serve BeoFont.ttf to the app; 0 = don't
    ```
 
 5. **Pairing:** the first time neomaster (or the `lgtv` tool) talks to the TV, the TV asks to allow

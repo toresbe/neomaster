@@ -1,7 +1,8 @@
 // N.MUSIC now playing, for an LG webOS TV.
 //
 // neomaster launches this app over SSAP when N.MUSIC starts on the BeoMaster 5, with launch
-// parameters { ma_url, ma_token, queue_id }. The app talks to Music Assistant's websocket API
+// parameters { ma_url, ma_token, queue_id, font_url }. font_url is the BM5 serving its own
+// BeoFont.ttf (B&O's, so not shipped in this app); without it the TV's sans-serif is used. The app talks to Music Assistant's websocket API
 // directly: it reads the BM5's queue and follows queue_updated / queue_time_updated events.
 // The last parameters are kept in localStorage, so launching it by hand also works.
 //
@@ -27,7 +28,7 @@
     var p = {};
     try { p = JSON.parse(localStorage.getItem(STORE) || '{}') || {}; } catch (e) { p = {}; }
     var q = new URLSearchParams(location.search);
-    ['ma_url', 'ma_token', 'queue_id', 'player_name'].forEach(function (k) { if (q.get(k)) p[k] = q.get(k); });
+    ['ma_url', 'ma_token', 'queue_id', 'player_name', 'font_url'].forEach(function (k) { if (q.get(k)) p[k] = q.get(k); });
     var launch = extra;
     if (!launch) {
       try {
@@ -38,6 +39,18 @@
     if (launch) for (var k in launch) if (launch[k] !== undefined && launch[k] !== '') p[k] = launch[k];
     try { localStorage.setItem(STORE, JSON.stringify(p)); } catch (e) { /* private mode */ }
     return p;
+  }
+
+  // ---- the BM5's font ------------------------------------------------------------------------
+  var fontApplied = null;
+  function applyFont(url) {
+    if (!url || url === fontApplied) return;
+    fontApplied = url;
+    var css = '@font-face { font-family: "BeoFont"; src: url("' + url.replace(/"/g, '%22') + '") format("truetype"); font-display: swap; }';
+    var el = document.getElementById('beofont') || document.head.appendChild(document.createElement('style'));
+    el.id = 'beofont';
+    el.textContent = css;
+    document.body.classList.add('beofont');
   }
 
   function httpBase() { return (params.ma_url || '').replace(/\/+$/, '').replace(/\/ws$/, ''); }
@@ -221,6 +234,7 @@
   function relaunch(detail) {
     var before = JSON.stringify([params.ma_url, params.ma_token, params.queue_id]);
     params = readParams(detail || null);
+    applyFont(params.font_url);
     if (JSON.stringify([params.ma_url, params.ma_token, params.queue_id]) !== before || !ws) connect();
     var sys = window.webOSSystem || window.PalmSystem;
     if (sys && sys.activate) sys.activate();
@@ -230,6 +244,7 @@
   document.addEventListener('webOSRelaunch', function (e) { relaunch(e.detail); }, true);
 
   params = readParams(null);
+  applyFont(params.font_url);
   connect();
   setInterval(tick, 500);
   setInterval(care, 60 * 1000);

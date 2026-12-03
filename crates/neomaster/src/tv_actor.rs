@@ -11,6 +11,10 @@
 //! The app plays no sound, so the TV's audio return to the room's video master (TOSLINK on
 //! Tore's BeoSystem 3) carries nothing and the master's source does not change.
 //!
+//! The stock BeoFont.ttf is B&O's and not in the repository; the BM5 has it on its Windows disk
+//! (`$NEOMASTER_STOCK_ASSETS`). The actor serves that file over HTTP on `font_port` and hands
+//! the app its URL, so the TV draws in the BM5's own face ([`serve_font`]).
+//!
 //! Configuration: the settings' `[tv]` (`host` empty: no actor). The first contact shows a
 //! pairing prompt on the TV; the key it gives, and the TV's certificate fingerprint, are kept in
 //! `pairing_file`.
@@ -66,6 +70,8 @@ struct Config {
     pairing_file: PathBuf,
     ma_url: String,
     ma_token: Option<String>,
+    /// Where the font server listens (None: no font served).
+    font_port: Option<u16>,
 }
 
 fn data_dir() -> PathBuf {
@@ -196,6 +202,9 @@ impl Actor {
         if let Some(q) = self.queue.borrow().clone() {
             params["queue_id"] = json!(q);
         }
+        if let (Some(port), Some(ip)) = (self.cfg.font_port, local_ip_towards(&self.cfg.host)) {
+            params["font_url"] = json!(format!("http://{ip}:{port}/{FONT_PATH}"));
+        }
         match s.launch(&self.cfg.app_id, Some(params)).await {
             Ok(()) => {
                 info!("LG TV: showing N.MUSIC (woke it: {}, in front before: {:?})", plan.woke, plan.previous);
@@ -252,6 +261,85 @@ impl Actor {
     }
 }
 
+/// The path the font is served at.
+const FONT_PATH: &str = "BeoFont.ttf";
+
+/// Our address on the route to the TV (a UDP "connect" sends nothing).
+fn local_ip_towards(host: &str) -> Option<std::net::IpAddr> {
+    let s = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    s.connect((host, 9)).ok()?;
+    s.local_addr().ok().map(|a| a.ip())
+}
+
+/// The HTTP response for one request line: the font for `GET /BeoFont.ttf`, 404 otherwise.
+/// CORS is open because the app's page comes from the TV (`file://`), and browsers fetch web
+/// fonts in CORS mode.
+fn font_response(request_line: &str, font: &[u8]) -> Vec<u8> {
+    let mut parts = request_line.split_whitespace();
+    let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    let path = path.split('?').next().unwrap_or("");
+    let ok = (method == "GET" || method == "HEAD") && path.trim_start_matches('/') == FONT_PATH;
+    let (status, ctype, body): (&str, &str, &[u8]) =
+        if ok { ("200 OK", "font/ttf", font) } else { ("404 Not Found", "text/plain", b"not found\n") };
+    let mut r = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\
+         Access-Control-Allow-Origin: *\r\nCache-Control: max-age=86400\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    if method != "HEAD" {
+        r.extend_from_slice(body);
+    }
+    r
+}
+
+/// Serve the stock font to the TV app. Returns false if there is none to serve.
+fn serve_font(rt: &tokio::runtime::Runtime, port: u16) -> bool {
+    let Some(root) = std::env::var_os(ui::assets::STOCK_ASSETS_ENV).filter(|d| !d.is_empty()) else {
+        info!("LG TV: ${} unset; the TV app uses its own font", ui::assets::STOCK_ASSETS_ENV);
+        return false;
+    };
+    let Some(path) = ui::assets::stock_font_path(std::path::Path::new(&root)) else {
+        info!("LG TV: no BeoFont.ttf under {}; the TV app uses its own font", root.to_string_lossy());
+        return false;
+    };
+    let font: std::sync::Arc<[u8]> = match std::fs::read(&path) {
+        Ok(b) => b.into(),
+        Err(e) => {
+            warn!("LG TV: {}: {e}", path.display());
+            return false;
+        }
+    };
+    let listener = match rt.block_on(tokio::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))) {
+        Ok(l) => l,
+        Err(e) => {
+            warn!("LG TV: font server on port {port}: {e}");
+            return false;
+        }
+    };
+    info!("LG TV: serving {} on port {port}", path.display());
+    rt.spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        loop {
+            let Ok((stream, peer)) = listener.accept().await else { continue };
+            let font = font.clone();
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                let read = tokio::time::timeout(Duration::from_secs(5), stream.read_line(&mut line)).await;
+                if !matches!(read, Ok(Ok(n)) if n > 0) {
+                    return;
+                }
+                // the rest of the request (headers) is not needed
+                debug!("LG TV: font server: {peer} {}", line.trim_end());
+                let _ = stream.get_mut().write_all(&font_response(&line, &font)).await;
+                let _ = stream.get_mut().shutdown().await;
+            });
+        }
+    });
+    true
+}
+
 /// Start the actor if `[tv] host` is set.
 pub fn spawn(
     rt: &tokio::runtime::Runtime,
@@ -288,10 +376,29 @@ pub fn spawn(
         pairing_file,
         ma_url,
         ma_token: ma.token(),
+        font_port: (tv.font_port != 0 && serve_font(rt, tv.font_port)).then_some(tv.font_port),
     };
     info!("LG TV: {} is N.MUSIC's now-playing screen (app {})", cfg.host, cfg.app_id);
     let pairing = load_pairing(&cfg.pairing_file);
     let (tx, rx) = mpsc::unbounded_channel();
     rt.spawn(Actor { cfg, pairing, queue, shown: None }.run(rx));
     Some(tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn font_server_answers() {
+        let r = String::from_utf8_lossy(&font_response("GET /BeoFont.ttf HTTP/1.1\r\n", b"TTF")).to_string();
+        assert!(r.starts_with("HTTP/1.1 200 OK\r\n"), "{r}");
+        assert!(r.contains("Content-Type: font/ttf\r\n") && r.contains("Access-Control-Allow-Origin: *"));
+        assert!(r.contains("Content-Length: 3\r\n") && r.ends_with("\r\n\r\nTTF"));
+        let h = String::from_utf8_lossy(&font_response("HEAD /BeoFont.ttf?v=1 HTTP/1.1", b"TTF")).to_string();
+        assert!(h.starts_with("HTTP/1.1 200") && h.ends_with("\r\n\r\n"));
+        for bad in ["GET / HTTP/1.1", "GET /etc/passwd HTTP/1.1", "POST /BeoFont.ttf HTTP/1.1", ""] {
+            assert!(String::from_utf8_lossy(&font_response(bad, b"TTF")).starts_with("HTTP/1.1 404"), "{bad:?}");
+        }
+    }
 }
