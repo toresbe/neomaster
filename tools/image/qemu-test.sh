@@ -71,13 +71,20 @@ stop_qemu() { monitor quit 2>/dev/null || kill $QPID 2>/dev/null; wait $QPID 2>/
 trap 'kill $QPID 2>/dev/null || true' EXIT
 
 started=
-fail() { echo "FAIL: $*"; echo "---- serial log (last 120 lines)"; tail -120 "$SERIAL" | tr -d '\r'; stop_qemu; exit 1; }
+fail() {
+  echo "FAIL: $*"
+  echo "---- serial log of the first boot, from the initramfs on"
+  tr -d '\r' < "$SERIAL" | awk '/Run \/init as init process/ {on=1} on && /Linux version/ {exit} on' | head -400
+  echo "---- serial log (last 60 lines)"; tail -60 "$SERIAL" | tr -d '\r'
+  stop_qemu; exit 1
+}
 t0=$(date +%s)
 while :; do
   sleep 5
   kill -0 $QPID 2>/dev/null || fail "QEMU exited"
   now=$(( $(date +%s) - t0 ))
   grep -qa 'Kernel panic' "$SERIAL" && fail "kernel panic"
+  [ "$(grep -ac 'Linux version' "$SERIAL")" -lt 2 ] || fail "the machine rebooted"
   if [ -z "$started" ] && grep -qa 'Started.*neomaster.service\|Started neomaster' "$SERIAL"; then
     started=$now
     echo "neomaster started after ${now}s; watching it for 60 s"

@@ -63,7 +63,7 @@ jobs:
           ls -l /dev/kvm || echo "no KVM: QEMU runs without acceleration"
 
       - name: Boot it in QEMU
-        run: tools/image/qemu-test.sh "$(cat out/LATEST)" --out out/qemu-test --timeout 1200
+        run: tools/image/qemu-test.sh "$(cat out/LATEST)" --out out/qemu-test --timeout 600
 
       - name: Screenshot in the log
         # Artifacts need a download; this lets the screenshot be read from the job log as well.
