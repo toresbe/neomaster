@@ -35,6 +35,7 @@ jobs:
       - name: Driver cache (openchrome .deb, via_agpring.ko)
         # build.sh keeps them per kernel version and patch set, and skips the builder chroot on a
         # hit. A new entry is saved each run, so a kernel update is cached from the next run on.
+        # Caches are per branch (a PR's runs see its own and master's, not a workflow_dispatch run's).
         uses: actions/cache@v4
         with:
           path: driver-cache
