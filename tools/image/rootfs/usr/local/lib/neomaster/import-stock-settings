@@ -10,7 +10,11 @@
 #   NTUSER.DAT  Software\Bang & Olufsen\Beolink PC
 #     SystemConfiguration   BeoIpcML's Masterlink configuration (crates/pc2/src/device.rs):
 #                           7 = source center (AUDIO MASTER off); 5/4/6/9/10 = audio master with
-#                           AM OPTION 0/1/2/5/6 (settings::names::AM_OPTIONS)
+#                           AM OPTION 0/1/2/5/6 (settings::names::AM_OPTIONS). MLConfig.dll
+#                           (FUN_10003a8a) writes it here and also to BeoSound5\Settings\
+#                           BS5SystemConfiguration or BM5SystemConfiguration, a copy per product
+#                           (BeoSound 5 or BeoMaster 5), so the copy for the other product can be
+#                           stale. It reads back only this one (FUN_10003a23), as does BeoIpcML.
 #     DefaultVolume, DefaultBass, DefaultTreble, DefaultLoudness   [link]
 #   NTUSER.DAT  Software\Bang & Olufsen\BeoSound5\Settings
 #     Delay                 Roles > DELAY
