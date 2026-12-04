@@ -253,15 +253,25 @@ solidtest 56/56, xformtest unchanged, presenttest flips 300/300, and six
 back-to-back sweeps ran without a stall.
 
 How fast the engines are (`test/opbench.c`, 1024x768 depth-24 pixmap,
-waiting for the engines by reading a pixel back): a textured composite
-(Over or Add, scaled, rotated or not, with or without a mask) costs about
-9 ns per destination pixel, a translucent solid fill about 3.7 ns, a 2D copy
-about 3.2 ns. Nearest filtering is no faster than bilinear. A 177x177 cover
-is 0.28 ms; a full-screen copy is 2.5 ms.
-A partial neomaster frame during a sweep (about 170k pixels redrawn, several
-layers) takes the server and engines about 4.3 ms from the first request
-until the flip is programmed. Per pixel the engines are the limit; drawing
-less is what makes frames cheaper.
+waiting for the engines by reading a pixel back), per destination pixel:
+
+| | ns/pixel |
+| --- | --- |
+| textured composite at 1:1 (Over or Add, with or without a constant mask) | 8.4-8.8 |
+| the same scaled down, 177x177 to 96x96 | about 15.6 |
+| rotated 601x101 image, per pixel of its bounding box | about 2.9 |
+| translucent solid fill | about 3.7 |
+| 2D copy | 3.2-3.8 |
+
+Nearest filtering is no faster than bilinear at 1:1 (not tried otherwise).
+A 177x177 cover is 0.28 ms, a full-screen copy 2.5 ms.
+
+A partial neomaster frame during a sweep takes about 4.3 ms from the start of
+drawing until the flip is programmed. Over the recorded sweeps (frames under
+300k pixels) that fits 0.9-2.0 ms plus 14-21 us per 1000 redrawn pixels
+(correlation 0.6-0.8): more than half of a typical frame depends on how much is
+redrawn. The message of the commit that tightened the damage says the cost
+is mostly per frame; that was wrong.
 
 ### Page flipping (0018)
 
