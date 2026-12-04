@@ -1,0 +1,10 @@
+[Match]
+Type=ether
+
+[Network]
+DHCP=yes
+LinkLocalAddressing=yes
+
+[DHCPv4]
+# Keep the same lease across boots
+ClientIdentifier=mac

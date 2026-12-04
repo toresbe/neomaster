@@ -1,0 +1,99 @@
+#!/bin/sh
+# Make neomaster's first settings file from the stock BM5 software's own settings, read from the
+# Windows registry hives on the internal disk (mounted read-only; nothing is written there).
+#
+#   import-stock-settings WINDOWS_ROOT SETTINGS_TOML
+#
+# Run by nm-prepare once, when neomaster has no settings file yet. Only values found in the hives
+# are written; everything else is neomaster's default. Value names and meanings:
+#
+#   NTUSER.DAT  Software\Bang & Olufsen\Beolink PC
+#     SystemConfiguration   BeoIpcML's Masterlink configuration (crates/pc2/src/device.rs):
+#                           7 = source center (AUDIO MASTER off); 5/4/6/9/10 = audio master with
+#                           AM OPTION 0/1/2/5/6 (settings::names::AM_OPTIONS). MLConfig.dll
+#                           (FUN_10003a8a) writes it here and also to BeoSound5\Settings\
+#                           BS5SystemConfiguration or BM5SystemConfiguration, a copy per product
+#                           (BeoSound 5 or BeoMaster 5), so the copy for the other product can be
+#                           stale. It reads back only this one (FUN_10003a23), as does BeoIpcML.
+#     DefaultVolume, DefaultBass, DefaultTreble, DefaultLoudness   [link]
+#   NTUSER.DAT  Software\Bang & Olufsen\BeoSound5\Settings
+#     Delay                 Roles > DELAY
+#     SourceCenterIRTimeout IR TIMEOUT
+#     NMMPlayerNRadioBufferTime   N.RADIO BUFFER
+#   NTUSER.DAT  ...\BeoSound5\Features\ActivePlaybackTimeOut, ...\BeoSound5\MOTS\DisableMOTS
+#   NTUSER.DAT  ...\BeoPlayer\Behaviour\BeoLanguage   LANGUAGE (ENG, DAN, ...)
+#   SYSTEM      ControlSet00n\Control\ComputerName\ComputerName\ComputerName   HOST NAME
+set -u
+WIN=${1:?usage: import-stock-settings WINDOWS_ROOT SETTINGS_TOML}
+OUT=${2:?usage: import-stock-settings WINDOWS_ROOT SETTINGS_TOML}
+
+first() { for f in "$@"; do [ -f "$f" ] && { echo "$f"; return 0; }; done; return 1; }
+NTUSER=$(first "$WIN/Documents and Settings/Administrator/NTUSER.DAT" "$WIN/Documents and Settings/Administrator/ntuser.dat") || {
+  echo "import-stock-settings: no Administrator NTUSER.DAT under $WIN"; exit 1; }
+SYSTEM=$(first "$WIN/WINDOWS/system32/config/SYSTEM" "$WIN/Windows/System32/config/SYSTEM" "$WIN/WINDOWS/system32/config/system") || SYSTEM=
+
+BO='\Software\Bang & Olufsen'
+get() { hivexget "$NTUSER" "$BO\\$1" "$2" 2>/dev/null; }
+# A whole number in lo..hi, or nothing.
+num() {
+  v=$1
+  case $v in ''|*[!0-9-]*) return 1 ;; esac
+  [ "$v" -ge "$2" ] 2>/dev/null && [ "$v" -le "$3" ] 2>/dev/null && echo "$v"
+}
+toml_str() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
+
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+add() { printf '%s\n' "$2" >> "$TMP/$1"; }
+
+# ---- Roles
+case $(get 'Beolink PC' SystemConfiguration) in
+  7) add roles 'audio_master = false' ;;
+  5) add roles 'audio_master = true'; add roles 'am_option = 0' ;;
+  4) add roles 'audio_master = true'; add roles 'am_option = 1' ;;
+  6) add roles 'audio_master = true'; add roles 'am_option = 2' ;;
+  9) add roles 'audio_master = true'; add roles 'am_option = 5' ;;
+  10) add roles 'audio_master = true'; add roles 'am_option = 6' ;;
+esac
+v=$(num "$(get 'BeoSound5\Settings' Delay)" 0 20) && add roles "delay = $v"
+
+# ---- System
+v=$(num "$(get 'BeoSound5\Settings' SourceCenterIRTimeout)" 2 10) && add system "ir_timeout = $v"
+case $(get 'BeoPlayer\Behaviour' BeoLanguage) in
+  DAN) add system 'language = "DANSK"' ;;
+  DEU|GER) add system 'language = "DEUTSCH"' ;;
+  ENG) add system 'language = "ENGLISH"' ;;
+  ESP|SPA) add system 'language = "ESPAÑOL"' ;;
+  FRA|FRE) add system 'language = "FRANÇAIS"' ;;
+  ITA) add system 'language = "ITALIANO"' ;;
+  NLD|DUT) add system 'language = "NEDERLANDS"' ;;
+esac
+
+# ---- Idle, Service
+v=$(num "$(get 'BeoSound5\Features' ActivePlaybackTimeOut)" 1 48) && add idle "active_playback_timeout_h = $v"
+v=$(num "$(get 'BeoSound5\Settings' NMMPlayerNRadioBufferTime)" 2 6) && add service "n_radio_buffer = $v"
+case $(get 'BeoSound5\MOTS' DisableMOTS) in 0) add service 'disable_mots = false' ;; 1) add service 'disable_mots = true' ;; esac
+
+# ---- Network: the Windows computer name
+if [ -n "$SYSTEM" ]; then
+  cs=$(num "$(hivexget "$SYSTEM" '\Select' Current 2>/dev/null)" 1 9) || cs=1
+  name=$(hivexget "$SYSTEM" "\\ControlSet00$cs\\Control\\ComputerName\\ComputerName" ComputerName 2>/dev/null)
+  case $name in ''|*[!A-Za-z0-9._-]*) ;; *) add network "host_name = $(toml_str "$name")" ;; esac
+fi
+
+# ---- Link
+v=$(num "$(get 'Beolink PC' DefaultVolume)" 0 90) && add link "start_volume = $v"
+v=$(num "$(get 'Beolink PC' DefaultBass)" -8 8) && add link "bass = $v"
+v=$(num "$(get 'Beolink PC' DefaultTreble)" -8 8) && add link "treble = $v"
+case $(get 'Beolink PC' DefaultLoudness) in 0) add link 'loudness = false' ;; 1) add link 'loudness = true' ;; esac
+
+mkdir -p "$(dirname "$OUT")"
+{
+  echo "# Made by import-stock-settings on $(date -u +%Y-%m-%d) from the stock BM5 software's settings"
+  echo "# ($NTUSER). Change them on the panel; this file is not read from Windows again."
+  echo "version = 1"
+  for s in roles system idle service network link; do
+    [ -s "$TMP/$s" ] && { printf '\n[%s]\n' "$s"; cat "$TMP/$s"; }
+  done
+} > "$OUT.tmp" && mv "$OUT.tmp" "$OUT"
+echo "import-stock-settings: wrote $OUT from $NTUSER"

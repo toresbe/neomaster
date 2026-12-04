@@ -1,0 +1,14 @@
+# Before neomaster starts: mount the BM5's internal Windows partition read-only for B&O's own font
+# and images (the image ships none of them), and read the owner's neomaster.env from the stick.
+[Unit]
+Description=Prepare neomaster (stock assets, owner settings)
+After=local-fs.target boot.mount systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/neomaster/prepare
+
+[Install]
+WantedBy=multi-user.target

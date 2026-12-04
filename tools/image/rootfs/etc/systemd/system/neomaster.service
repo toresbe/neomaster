@@ -1,0 +1,26 @@
+[Unit]
+Description=neomaster, the BeoMaster 5 panel UI
+Documentation=https://github.com/toresbe/neomaster
+Wants=nm-xorg.service nm-prepare.service
+After=nm-xorg.service nm-prepare.service avahi-daemon.service sound.target
+BindsTo=nm-xorg.service
+
+[Service]
+User=neomaster
+Group=neomaster
+SupplementaryGroups=audio plugdev video
+RuntimeDirectory=neomaster
+Environment=HOME=/data/neomaster DISPLAY=:0 XAUTHORITY=/run/nm-xorg/xauth XDG_RUNTIME_DIR=/run/neomaster
+Environment=NEOMASTER_DEBUG_SOCKET=/run/neomaster/debug.sock
+EnvironmentFile=/etc/default/neomaster
+# Written by nm-prepare.service: B&O's look, if the internal Windows disk has it, and the owner's
+# neomaster.env from the stick's NEOMASTER partition (see neomaster.env.example there)
+EnvironmentFile=-/run/nm-prepare/assets.env
+EnvironmentFile=-/run/nm-prepare/owner.env
+ExecStartPre=/usr/local/lib/neomaster/wait-for-x
+ExecStart=/usr/bin/neomaster --sim --panel --usb --debug $NEOMASTER_ARGS
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

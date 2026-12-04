@@ -1,0 +1,10 @@
+# Defaults for neomaster.service. Override them in neomaster.env on the stick's NEOMASTER
+# partition rather than here (this file is in the read-only root).
+RUST_LOG=info
+NEOMASTER_PLAYER_NAME="BeoMaster 5"
+# The BM5's line out to the PC2 is the onboard VIA VT1708 (card VT82xx); card 0 is often the
+# A.AUX USB adapter, so name it.
+NEOMASTER_PLAYER_DEVICE=plughw:CARD=VT82xx,DEV=0
+NEOMASTER_AUX_PLAYBACK=plughw:CARD=VT82xx,DEV=0
+# Extra command-line options, e.g. --role audio-master or --debug-tcp 7155
+NEOMASTER_ARGS=
