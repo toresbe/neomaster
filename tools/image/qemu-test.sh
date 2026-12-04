@@ -50,13 +50,11 @@ QEMU=(qemu-system-i386 -m 1024 -smp 1 -vga std
   -drive if=none,id=stick,format=raw,file="$DISK"
   -device usb-storage,bus=ehci.0,drive=stick,bootindex=0
   -nic user,model=e1000)
-[ -e /dev/kvm ] && [ -w /dev/kvm ] && QEMU+=(-accel kvm) || QEMU+=(-accel tcg)
+ACCEL=tcg
+[ -e /dev/kvm ] && [ -w /dev/kvm ] && ACCEL=kvm
 if [ -n "$INTERACTIVE" ]; then
-  exec "${QEMU[@]}" -serial stdio
+  exec "${QEMU[@]}" -accel $ACCEL -serial stdio
 fi
-rm -f "$SERIAL" "$MON"
-"${QEMU[@]}" -display none -serial file:"$SERIAL" -monitor unix:"$MON",server,nowait &
-QPID=$!
 monitor() {
   python3 - "$MON" "$1" <<'PY'
 import socket, sys, time
@@ -68,9 +66,6 @@ except Exception: pass
 PY
 }
 stop_qemu() { monitor quit 2>/dev/null || kill $QPID 2>/dev/null; wait $QPID 2>/dev/null || true; }
-trap 'kill $QPID 2>/dev/null || true' EXIT
-
-started=
 fail() {
   echo "FAIL: $*"
   echo "---- serial log of the first boot, from the initramfs on"
@@ -78,20 +73,49 @@ fail() {
   echo "---- serial log (last 60 lines)"; tail -60 "$SERIAL" | tr -d '\r'
   stop_qemu; exit 1
 }
-t0=$(date +%s)
-while :; do
-  sleep 5
-  kill -0 $QPID 2>/dev/null || fail "QEMU exited"
-  now=$(( $(date +%s) - t0 ))
-  grep -qa 'Kernel panic' "$SERIAL" && fail "kernel panic"
-  [ "$(grep -ac 'Linux version' "$SERIAL")" -lt 2 ] || fail "the machine rebooted"
-  if [ -z "$started" ] && grep -qa 'Started.*neomaster.service\|Started neomaster' "$SERIAL"; then
-    started=$now
-    echo "neomaster started after ${now}s; watching it for 30 s"
+
+# One boot. -no-reboot makes a reset (a triple fault, or the kernel rebooting) end QEMU, and
+# -d cpu_reset logs the CPU state at that moment. Returns 3 when the machine reset before
+# neomaster started.
+boot() {
+  rm -f "$SERIAL" "$MON" "$OUT/qemu-$1.log"
+  "${QEMU[@]}" -accel "$1" -no-reboot -d guest_errors,cpu_reset -D "$OUT/qemu-$1.log" \
+    -display none -serial file:"$SERIAL" -monitor unix:"$MON",server,nowait &
+  QPID=$!
+  trap 'kill $QPID 2>/dev/null || true' EXIT
+  started=
+  t0=$(date +%s)
+  while :; do
+    sleep 5
+    now=$(( $(date +%s) - t0 ))
+    grep -qa 'Kernel panic' "$SERIAL" && fail "kernel panic"
+    if ! kill -0 $QPID 2>/dev/null; then
+      [ -z "$started" ] && return 3
+      fail "QEMU exited (the machine reset) while neomaster ran"
+    fi
+    if [ -z "$started" ] && grep -qa 'Started.*neomaster.service\|Started neomaster' "$SERIAL"; then
+      started=$now
+      echo "neomaster started after ${now}s ($1); watching it for 30 s"
+    fi
+    if [ -n "$started" ] && [ $((now - started)) -ge 30 ]; then return 0; fi
+    [ "$now" -lt "$TIMEOUT" ] || fail "neomaster did not start within ${TIMEOUT}s"
+  done
+}
+
+rc=0; boot $ACCEL || rc=$?
+if [ $rc = 3 ]; then
+  echo "the machine reset during boot under $ACCEL; serial log up to there:"
+  tr -d '\r' < "$SERIAL" | tail -15
+  echo "---- QEMU's CPU state at the reset (last 40 lines of qemu-$ACCEL.log)"
+  tail -40 "$OUT/qemu-$ACCEL.log" 2>/dev/null
+  if [ $ACCEL = kvm ]; then
+    # Seen on GitHub's runners now and then, always under KVM (nested virtualization) and right
+    # after the initramfs starts udev. Boot again without KVM to tell the image from the host.
+    echo "::warning::the image reset under KVM during boot; booting it again under TCG"
+    rc=0; boot tcg || rc=$?
   fi
-  if [ -n "$started" ] && [ $((now - started)) -ge 30 ]; then break; fi
-  [ "$now" -lt "$TIMEOUT" ] || fail "neomaster did not start within ${TIMEOUT}s"
-done
+  [ $rc = 0 ] || fail "the machine reset during boot"
+fi
 monitor "screendump $OUT/screen.png -f png" || true
 monitor "screendump $OUT/screen.ppm" || true
 stop_qemu
