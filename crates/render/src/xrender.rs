@@ -48,6 +48,14 @@ impl From<&'static str> for Error {
     }
 }
 
+/// Images sent to the X server, and what that cost the render thread.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Uploads {
+    pub images: u32,
+    pub convert_us: u64,
+    pub send_us: u64,
+}
+
 pub struct XRenderer {
     conn: Arc<RustConnection>,
     window: Window,
@@ -80,6 +88,7 @@ pub struct XRenderer {
     profiling: bool,
     profile: Vec<(String, u32)>,
     damaged: u64,
+    uploads: Uploads,
     /// Page flipping through the Present extension, when the server offers it (see
     /// [`XRenderer::enable_flip`]).
     flip: Option<Flip>,
@@ -212,6 +221,7 @@ impl XRenderer {
             profiling: std::env::var_os("NEOMASTER_RENDER_PROFILE").is_some_and(|v| v == "1"),
             profile: Vec::new(),
             damaged: 0,
+            uploads: Uploads::default(),
             flip: None,
             win_format,
             depth: screen.root_depth,
@@ -470,6 +480,19 @@ impl XRenderer {
         Ok(serial)
     }
 
+    /// Upload the first of `images` the server does not have yet. Returns whether there was one.
+    pub fn preload(&mut self, images: &[std::sync::Arc<crate::Image>]) -> Result<bool, Error> {
+        let Some(image) = images.iter().find(|i| !self.images.contains_key(&i.id())) else { return Ok(false) };
+        self.image_picture(image)?;
+        self.conn.flush()?;
+        Ok(true)
+    }
+
+    /// Image uploads since the last call.
+    pub fn take_uploads(&mut self) -> Uploads {
+        std::mem::take(&mut self.uploads)
+    }
+
     /// Pixels redrawn since the last call (both buffers, and the blend).
     pub fn take_damaged(&mut self) -> u64 {
         std::mem::take(&mut self.damaged)
@@ -570,7 +593,9 @@ impl XRenderer {
         self.conn.create_pixmap(32, pixmap, self.window, w, h)?;
         let gc = self.conn.generate_id()?;
         self.conn.create_gc(gc, pixmap, &Default::default())?;
+        let t0 = Instant::now();
         let data = image.premultiplied_bgra();
+        let t1 = Instant::now();
         let stride = image.width as usize * 4;
         // stay well inside the maximum request length
         let rows_per = ((self.conn.maximum_request_bytes().saturating_sub(64)) / stride.max(1)).clamp(1, 4096);
@@ -585,6 +610,9 @@ impl XRenderer {
         self.conn.render_set_picture_filter(pict, b"bilinear", &[])?;
         self.conn.free_pixmap(pixmap)?;
         self.images.insert(image.id(), pict);
+        self.uploads.images += 1;
+        self.uploads.convert_us += (t1 - t0).as_micros() as u64;
+        self.uploads.send_us += t1.elapsed().as_micros() as u64;
         Ok(pict)
     }
 

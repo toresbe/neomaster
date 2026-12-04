@@ -39,6 +39,10 @@ const LIST_MAX_W_CENTRE: f32 = 230.0;
 const COVER_R: f32 = 379.0;
 const COVER_STEP: f32 = 19.65;
 const COVER_SMALL: f32 = 81.0;
+/// Covers made and uploaded ahead on each side of the cursor.
+const COVERS_AHEAD: usize = 6;
+/// Covers made ahead per frame.
+const COVERS_MADE: usize = 2;
 const COVER_BIG: f32 = 108.0;
 
 const SMALL: f32 = 16.0;
@@ -353,6 +357,40 @@ impl Ui {
         }
     }
 
+    /// Name the covers of the entries next to the cursor as upcoming, those in the direction the
+    /// list is moving first. At most [`COVERS_MADE`] that are not made yet are made per frame.
+    fn upcoming_covers(&mut self, s: &mut Scene, z: usize) {
+        let Some(level) = self.level_of(z) else { return };
+        let cursor = level.cursor;
+        // the list trails the cursor
+        let lag = cursor as f32 - level.scroll;
+        let up = (1..=COVERS_AHEAD).map(|d| cursor.checked_add(d));
+        let down = (1..=COVERS_AHEAD).map(|d| cursor.checked_sub(d));
+        let near: Vec<Option<usize>> = if lag > 0.05 {
+            up.chain(down).collect()
+        } else if lag < -0.05 {
+            down.chain(up).collect()
+        } else {
+            up.zip(down).flat_map(|(a, b)| [a, b]).collect()
+        };
+        let items: Vec<Item> = near.into_iter().flatten().filter_map(|i| level.items.get(i).copied()).collect();
+        let mut made = 0;
+        for item in items {
+            let cover = match item {
+                Item::Album(a) => Some(self.lib.albums[a].cover),
+                _ => self.selection_of(item).map(|sel| sel.0),
+            };
+            let Some(cover) = cover else { continue };
+            if !self.has_art(cover) {
+                if made == COVERS_MADE {
+                    continue;
+                }
+                made += 1;
+            }
+            s.upcoming.push(self.art(cover));
+        }
+    }
+
     fn paint_list(&mut self, s: &mut Scene, z: usize, opacity: f32, now: Time) {
         let Some(level) = self.level_of(z) else { return };
         let (scroll, cursor, alphabetical) = (level.scroll, level.cursor, level.alphabetical);
@@ -371,6 +409,7 @@ impl Ui {
             .collect();
         if let Some(item) = current {
             self.paint_selection(s, item, opacity, false);
+            self.upcoming_covers(s, z);
         }
         if self.context.is_some() && z == self.zone_index() {
             self.paint_context(s, opacity);
@@ -405,6 +444,9 @@ impl Ui {
             level.items.iter().enumerate().map(|(i, it)| (i as f32 - scroll, *it)).filter(|(d, _)| d.abs() < 4.0).collect();
         if let Some(item) = current {
             self.paint_selection(s, item, opacity, placeholders);
+            if !placeholders {
+                self.upcoming_covers(s, z);
+            }
         }
         if self.context.is_some() && z == self.zone_index() {
             self.paint_context(s, opacity);
