@@ -117,7 +117,7 @@ PKGS=(
   # neomaster and the programs it runs
   libasound2 libturbojpeg0 alsa-utils shairport-sync avahi-daemon libnss-mdns
   # B&O's font and images, read from the internal Windows disk
-  ntfs-3g
+  ntfs-3g libhivex-bin
 )
 log "debootstrap $SUITE $ARCH into $ROOT"
 debootstrap --arch=$ARCH --variant=minbase "$SUITE" "$ROOT" "$MIRROR"

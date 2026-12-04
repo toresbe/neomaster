@@ -75,6 +75,25 @@ Then systemd starts:
   on the BM5's NTFS partitions. The partition that has them stays mounted **read-only**
   (`ntfs-3g -o ro`) at `/mnt/bm5-win`, and neomaster gets `NEOMASTER_STOCK_ASSETS`. The image ships
   no B&O files; without the internal disk, neomaster uses its bundled font and images.
+- The first time, if neomaster has no settings file yet, `nm-prepare` also makes one from the
+  stock software's own settings in the Windows registry
+  (`rootfs/usr/local/lib/neomaster/import-stock-settings`, read with `hivexget` from the
+  read-only mount). It carries over:
+
+  | neomaster setting | From (`NTUSER.DAT`, `Software\Bang & Olufsen\...`) |
+  | --- | --- |
+  | `roles.audio_master`, `roles.am_option` | `Beolink PC\SystemConfiguration`: 7 = source center, 5/4/6/9/10 = audio master with AM OPTION 0/1/2/5/6 |
+  | `roles.delay` | `BeoSound5\Settings\Delay` |
+  | `system.ir_timeout` | `BeoSound5\Settings\SourceCenterIRTimeout` |
+  | `system.language` | `BeoPlayer\Behaviour\BeoLanguage` (ENG, DAN, ...) |
+  | `idle.active_playback_timeout_h` | `BeoSound5\Features\ActivePlaybackTimeOut` |
+  | `service.n_radio_buffer`, `service.disable_mots` | `BeoSound5\Settings\NMMPlayerNRadioBufferTime`, `BeoSound5\MOTS\DisableMOTS` |
+  | `link.start_volume`, `bass`, `treble`, `loudness` | `Beolink PC\DefaultVolume`, `DefaultBass`, `DefaultTreble`, `DefaultLoudness` |
+  | `network.host_name` | the Windows computer name (`SYSTEM` hive) |
+
+  Values outside their range are left at neomaster's defaults. It runs once (a marker in
+  `/data/neomaster/.config/neomaster`); after that the panel's settings are kept, and
+  `neomaster.env` still wins over both.
 - `nm-xorg.service`: Xorg on vt7. On the BM5's CX700 (PCI 1106:3157) it loads `via_agpring` and
   uses `/etc/X11/neomaster-bm5.conf` (openchrome with `MigrationHeuristic always`,
   `ExaTransform`, `AGPRing`, `PageFlip`). Elsewhere, such as QEMU, Xorg configures itself. It is
@@ -98,7 +117,11 @@ system around neomaster, not the openchrome driver; that still needs a BM5.
 
 ## Not done yet
 
-- A first-boot screen on the panel for the network, Music Assistant and the Masterlink role.
+- A first-boot screen on the panel for the network and Music Assistant (the Masterlink role comes
+  from the stock settings, when the internal disk has them).
+- Source names (`roles.names`) and the Music Assistant address are not imported: the stock
+  software has no Music Assistant, and how its `Saved*SourceName` values map to slots isn't
+  decoded yet.
 - Updates in place. Partition 2 has room for a bigger root, but for now a new version means
   writing the stick again (settings on `/data` are lost with it).
 - Boot time from a stick on the BM5 has not been measured.
