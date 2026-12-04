@@ -29,19 +29,32 @@ jobs:
             target/i686-docker/cargo-home/registry
             target/i686-docker/cargo-home/git
             target/i686-docker/release
-          key: image-neomaster-i686-${{ hashFiles('Cargo.lock') }}
+          key: image-neomaster-i686-${{ hashFiles('Cargo.lock', 'crates/**') }}
           restore-keys: image-neomaster-i686-
 
-      - name: Build neomaster (i686, in a Debian bookworm container)
+      - name: Driver cache (openchrome .deb, via_agpring.ko)
+        # build.sh keeps them per kernel version and patch set, and skips the builder chroot on a
+        # hit. A new entry is saved each run, so a kernel update is cached from the next run on.
+        uses: actions/cache@v4
+        with:
+          path: driver-cache
+          key: image-drivers-${{ hashFiles('drivers/openchrome/**') }}-${{ github.run_id }}
+          restore-keys: image-drivers-${{ hashFiles('drivers/openchrome/**') }}-
+
+      - name: Start the neomaster build (i686, in a Debian bookworm container, in the background)
         # The same as tools/deploy/deploy.sh --build docker: built against bookworm's glibc and
-        # libraries, which the image has.
+        # libraries, which the image has. It runs while debootstrap does; build.sh waits for it
+        # (NEOMASTER_WAIT) before it installs the binary.
         run: |
-          printf 'FROM --platform=linux/386 rust:1-bookworm\nRUN apt-get update && apt-get install -y --no-install-recommends libasound2-dev libturbojpeg0-dev pkg-config && rm -rf /var/lib/apt/lists/*\n' \
-            | docker build --platform linux/386 -t neomaster-i686-build -
-          docker run --rm --platform linux/386 --user "$(id -u):$(id -g)" -v "$PWD:/src" -w /src \
-            -e CARGO_HOME=/src/target/i686-docker/cargo-home -e CARGO_TARGET_DIR=/src/target/i686-docker \
-            neomaster-i686-build cargo build --release -p neomaster
-          file target/i686-docker/release/neomaster
+          mkdir -p target/i686-docker/release
+          rm -f target/i686-docker/release/neomaster.status   # the cache may have an old one
+          nohup sh -c '
+            printf "FROM --platform=linux/386 rust:1-bookworm\nRUN apt-get update && apt-get install -y --no-install-recommends libasound2-dev libturbojpeg0-dev pkg-config && rm -rf /var/lib/apt/lists/*\n" \
+              | docker build -q --platform linux/386 -t neomaster-i686-build - \
+            && docker run --rm --platform linux/386 --user "$(id -u):$(id -g)" -v "$PWD:/src" -w /src \
+              -e CARGO_HOME=/src/target/i686-docker/cargo-home -e CARGO_TARGET_DIR=/src/target/i686-docker \
+              neomaster-i686-build cargo build --release -p neomaster
+            echo $? > target/i686-docker/release/neomaster.status' > target/i686-docker/build.log 2>&1 &
 
       - name: Install image tools
         run: |
@@ -51,9 +64,14 @@ jobs:
 
       - name: Build the image
         run: |
-          sudo --preserve-env=NM_VERSION tools/image/build.sh \
-            --neomaster target/i686-docker/release/neomaster --out out --work /var/tmp/nm-image
-          sudo chown -R "$(id -u):$(id -g)" out
+          sudo NEOMASTER_WAIT=900 DRIVER_CACHE="$PWD/driver-cache" tools/image/build.sh \
+            --neomaster target/i686-docker/release/neomaster --out out --work /var/tmp/nm-image \
+            || { echo "---- neomaster build log"; tail -40 target/i686-docker/build.log; exit 1; }
+          sudo chown -R "$(id -u):$(id -g)" out driver-cache
+
+      - name: neomaster build log
+        if: always()
+        run: cat target/i686-docker/build.log || true
 
       - name: Enable KVM
         run: |

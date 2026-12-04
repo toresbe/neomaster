@@ -17,6 +17,10 @@
 #   NM_VERSION       version string shown in the image (default: git describe)
 #   DISK_ID          MBR disk identifier, 8 hex digits (default: random)
 #   KEEP_WORK=1      keep the chroots after the build
+#   DRIVER_CACHE     directory for the built openchrome .deb and via_agpring.ko, kept per kernel
+#                    version and patch set; a hit skips the builder chroot
+#   NEOMASTER_WAIT   seconds to wait for --neomaster to appear (CI builds it alongside); when
+#                    NEOMASTER_WAIT is set, PATH.status must hold the build's exit status
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -44,8 +48,17 @@ while [ $# -gt 0 ]; do
   shift
 done
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
-[ -n "$NEOMASTER_BIN" ] && [ -x "$NEOMASTER_BIN" ] || { echo "--neomaster: an i686 neomaster binary is needed"; exit 2; }
-file -b "$NEOMASTER_BIN" 2>/dev/null | grep -q "Intel 80386" || { echo "$NEOMASTER_BIN is not an i386 ELF"; exit 2; }
+[ -n "$NEOMASTER_BIN" ] || { echo "--neomaster: an i686 neomaster binary is needed"; exit 2; }
+check_neomaster() {
+  if [ -n "${NEOMASTER_WAIT:-}" ]; then
+    local i=0
+    while [ ! -s "$NEOMASTER_BIN.status" ] && [ $i -lt "$NEOMASTER_WAIT" ]; do sleep 2; i=$((i + 2)); done
+    [ "$(cat "$NEOMASTER_BIN.status" 2>/dev/null)" = 0 ] || { echo "the neomaster build failed or did not finish"; exit 1; }
+  fi
+  [ -x "$NEOMASTER_BIN" ] || { echo "no neomaster binary at $NEOMASTER_BIN"; exit 2; }
+  file -b "$NEOMASTER_BIN" 2>/dev/null | grep -q "Intel 80386" || { echo "$NEOMASTER_BIN is not an i386 ELF"; exit 2; }
+}
+[ -n "${NEOMASTER_WAIT:-}" ] || check_neomaster
 NM_VERSION=${NM_VERSION:-$(git -C "$REPO" describe --always --dirty 2>/dev/null || echo unknown)}
 DISK_ID=${DISK_ID:-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')}
 WORK=${WORK:-$(mktemp -d /var/tmp/nm-image.XXXXXX)}
@@ -135,6 +148,13 @@ KVER=$(basename "$(ls -d "$ROOT"/lib/modules/* | sort -V | tail -1)")
 echo "kernel $KVER"
 
 # ---------------------------------------------------------------- 2. builder: openchrome, via_agpring
+DRIVERS=$WORK/drivers
+mkdir -p "$DRIVERS"
+DRIVER_KEY=$KVER-$(cat "$REPO"/drivers/openchrome/patches/* "$REPO"/drivers/openchrome/via_agpring/* | sha256sum | cut -c1-16)
+if [ -n "${DRIVER_CACHE:-}" ] && ls "$DRIVER_CACHE/$DRIVER_KEY"/xserver-xorg-video-openchrome_*.deb "$DRIVER_CACHE/$DRIVER_KEY/via_agpring.ko" >/dev/null 2>&1; then
+  log "openchrome and via_agpring from the cache ($DRIVER_KEY)"
+  cp "$DRIVER_CACHE/$DRIVER_KEY"/* "$DRIVERS/"
+else
 log "debootstrap the builder chroot"
 debootstrap --arch=$ARCH --variant=buildd "$SUITE" "$BUILDER" "$MIRROR"
 chroot_mounts "$BUILDER"
@@ -156,14 +176,20 @@ in_chroot "$BUILDER" sh -ec '
 log "building via_agpring for $KVER"
 in_chroot "$BUILDER" make -C "/usr/src/linux-headers-$KVER" M=/build/via_agpring modules
 chroot_umounts "$BUILDER"
+cp "$BUILDER"/build/xserver-xorg-video-openchrome_*.deb "$BUILDER/build/via_agpring/via_agpring.ko" "$DRIVERS/"
+if [ -n "${DRIVER_CACHE:-}" ]; then
+  rm -rf "$DRIVER_CACHE"; mkdir -p "$DRIVER_CACHE/$DRIVER_KEY"; cp "$DRIVERS"/* "$DRIVER_CACHE/$DRIVER_KEY/"
+fi
+fi
 
 # ---------------------------------------------------------------- 3. into the image
 log "installing the driver, the module and neomaster"
 mkdir -p "$ROOT/tmp/debs"
-cp "$BUILDER"/build/xserver-xorg-video-openchrome_*.deb "$ROOT/tmp/debs/"
+check_neomaster
+cp "$DRIVERS"/xserver-xorg-video-openchrome_*.deb "$ROOT/tmp/debs/"
 in_chroot "$ROOT" sh -ec 'apt-get install -y -q /tmp/debs/xserver-xorg-video-openchrome_*.deb && apt-mark hold xserver-xorg-video-openchrome'
 rm -rf "$ROOT/tmp/debs"
-install -D -m644 "$BUILDER/build/via_agpring/via_agpring.ko" "$ROOT/lib/modules/$KVER/extra/via_agpring.ko"
+install -D -m644 "$DRIVERS/via_agpring.ko" "$ROOT/lib/modules/$KVER/extra/via_agpring.ko"
 in_chroot "$ROOT" depmod -a "$KVER"
 install -D -m755 "$NEOMASTER_BIN" "$ROOT/usr/bin/neomaster"
 echo "neomaster needs:"; readelf -d "$NEOMASTER_BIN" | awk '/NEEDED/ {print "  " $NF}'
@@ -223,7 +249,9 @@ log "squashfs"
 SQ=$WORK/root.squashfs
 rm -f "$SQ"
 # /boot lives on partition 1; the copies in the squashfs would only take space.
-mksquashfs "$ROOT" "$SQ" -comp xz -Xbcj x86 -noappend -wildcards -e 'boot/*' -quiet
+# zstd: several times faster to build than xz, and much faster for the C7 to read at boot, for
+# a slightly bigger root.
+mksquashfs "$ROOT" "$SQ" -comp zstd -Xcompression-level 15 -noappend -wildcards -e 'boot/*' -quiet
 SQ_MIB=$(( ($(stat -c %s "$SQ") + 1048575) / 1048576 ))
 ROOT_MIB=$(( SQ_MIB + SQ_MIB / 4 + 16 ))   # room for a bigger root in place later
 IMG_MIB=$(( 1 + BOOT_MIB + ROOT_MIB + DATA_MIB ))

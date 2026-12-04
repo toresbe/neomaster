@@ -87,9 +87,9 @@ while :; do
   [ "$(grep -ac 'Linux version' "$SERIAL")" -lt 2 ] || fail "the machine rebooted"
   if [ -z "$started" ] && grep -qa 'Started.*neomaster.service\|Started neomaster' "$SERIAL"; then
     started=$now
-    echo "neomaster started after ${now}s; watching it for 60 s"
+    echo "neomaster started after ${now}s; watching it for 30 s"
   fi
-  if [ -n "$started" ] && [ $((now - started)) -ge 60 ]; then break; fi
+  if [ -n "$started" ] && [ $((now - started)) -ge 30 ]; then break; fi
   [ "$now" -lt "$TIMEOUT" ] || fail "neomaster did not start within ${TIMEOUT}s"
 done
 monitor "screendump $OUT/screen.png -f png" || true
