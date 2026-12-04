@@ -37,7 +37,7 @@ pub fn blend(earlier: &Scene, newer: &Scene) -> Scene {
         items.extend(b[start..b.len() - end].iter().map(newer_part));
         items.extend_from_slice(&b[b.len() - end..]);
     }
-    Scene { background: newer.background, items }
+    Scene { background: newer.background, items, upcoming: newer.upcoming.clone() }
 }
 
 fn merge(x: &Primitive, y: &Primitive, out: &mut Vec<Primitive>) {
@@ -134,8 +134,12 @@ mod tests {
     fn same_items_stay_and_colour_changes_average() {
         let img = Image::from_fn(4, 4, |_, _| [255, 255, 255, 255]);
         let label = |c| Primitive::Text { x: 5, y: 5, size: 20, color: c, align: Align::Left, text: "ALBUMS".into() };
-        let a = Scene { background: Color::BLACK, items: vec![label(Color::rgb(128, 128, 128)), beam(0.1, &img)] };
-        let b = Scene { background: Color::BLACK, items: vec![label(Color::WHITE), beam(0.1, &img)] };
+        let a = Scene {
+            background: Color::BLACK,
+            items: vec![label(Color::rgb(128, 128, 128)), beam(0.1, &img)],
+            ..Scene::default()
+        };
+        let b = Scene { background: Color::BLACK, items: vec![label(Color::WHITE), beam(0.1, &img)], ..Scene::default() };
         let m = blend(&a, &b);
         assert_eq!(m.items.len(), 2);
         assert_eq!(m.items[0], label(Color::rgb(192, 192, 192)));
@@ -145,8 +149,8 @@ mod tests {
     #[test]
     fn moved_items_are_drawn_twice_at_half_strength() {
         let img = Image::from_fn(4, 4, |_, _| [255, 255, 255, 255]);
-        let a = Scene { background: Color::BLACK, items: vec![beam(0.1, &img)] };
-        let b = Scene { background: Color::BLACK, items: vec![beam(0.2, &img)] };
+        let a = Scene { background: Color::BLACK, items: vec![beam(0.1, &img)], ..Scene::default() };
+        let b = Scene { background: Color::BLACK, items: vec![beam(0.2, &img)], ..Scene::default() };
         let m = blend(&a, &b);
         assert_eq!(m.items.len(), 2);
         for (item, angle) in m.items.iter().zip([0.1, 0.2]) {
@@ -158,8 +162,8 @@ mod tests {
     #[test]
     fn inserted_items_are_drawn_from_the_newer_scene() {
         let fill = |x| Primitive::Fill { rect: Rect::new(x, 0, 10, 10), color: Color::WHITE };
-        let a = Scene { background: Color::BLACK, items: vec![fill(0), fill(50)] };
-        let b = Scene { background: Color::BLACK, items: vec![fill(0), fill(20), fill(50)] };
+        let a = Scene { background: Color::BLACK, items: vec![fill(0), fill(50)], ..Scene::default() };
+        let b = Scene { background: Color::BLACK, items: vec![fill(0), fill(20), fill(50)], ..Scene::default() };
         let m = blend(&a, &b);
         let added = Primitive::Fill { rect: Rect::new(20, 0, 10, 10), color: Color::WHITE.with_opacity(0.5) };
         assert_eq!(m.items, vec![fill(0), added, fill(50)]);

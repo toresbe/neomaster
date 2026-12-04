@@ -200,7 +200,7 @@ mod tests {
     }
 
     fn scene(items: Vec<Primitive>) -> Scene {
-        Scene { background: Color::BLACK, items }
+        Scene { background: Color::BLACK, items, ..Scene::default() }
     }
 
     fn bounds(p: &Primitive, out: &mut Vec<Rect>) {

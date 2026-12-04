@@ -221,11 +221,14 @@ pub enum Primitive {
 pub struct Scene {
     pub background: Color,
     pub items: Vec<Primitive>,
+    /// Images likely in one of the next frames, most likely first. Not drawn: a backend may
+    /// upload them while it waits for this frame to be shown.
+    pub upcoming: Vec<Arc<Image>>,
 }
 
 impl Scene {
     pub fn new(background: Color) -> Scene {
-        Scene { background, items: Vec::new() }
+        Scene { background, ..Scene::default() }
     }
     pub fn fill(&mut self, rect: Rect, color: Color) {
         self.items.push(Primitive::Fill { rect, color });

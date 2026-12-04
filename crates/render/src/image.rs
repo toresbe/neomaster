@@ -105,6 +105,10 @@ impl Image {
     /// Premultiplied BGRA (little-endian ARGB32), what XRender and most framebuffers take.
     pub fn premultiplied_bgra(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.rgba.len());
+        if self.rgba.chunks_exact(4).all(|p| p[3] == 255) {
+            out.extend(self.rgba.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]));
+            return out;
+        }
         for p in self.rgba.chunks_exact(4) {
             let a = p[3] as u32;
             let pm = |v: u8| ((v as u32 * a + 127) / 255) as u8;

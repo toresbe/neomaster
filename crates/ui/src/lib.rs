@@ -1711,6 +1711,15 @@ impl Ui {
         s.text(24, 702, 15, grey, left, format!("row {row} of {rows}"));
     }
 
+    /// Whether [`Ui::art`] has this cover ready.
+    fn has_art(&self, cover: Cover) -> bool {
+        match (cover.slot, cover.rgb) {
+            (Some(slot), _) if self.lib.covers.is_some() => self.art.contains_key(&ArtKey::Slot(slot)),
+            (_, Some(rgb)) => self.art.contains_key(&ArtKey::Rgb(rgb)),
+            _ => true,
+        }
+    }
+
     /// A cover as an image: the atlas slot, else a sleeve in the cover's average colour, else
     /// the stock default cover. Made once and kept.
     fn art(&mut self, cover: Cover) -> Arc<Image> {
@@ -1748,6 +1757,22 @@ mod tests {
 
     fn ms(n: u64) -> Time {
         Duration::from_millis(n)
+    }
+
+    #[test]
+    fn covers_by_the_cursor_are_named_ahead() {
+        let zones = n_music_zones();
+        let z = zones.iter().position(|z| z.name == "COVERS").unwrap();
+        let mut ui = ui_at(zone_pointer(&zones, z));
+        let s = ui.scene(ms(5000));
+        assert!(!s.upcoming.is_empty());
+        // a few new ones a frame, so the rest follow in later frames
+        assert!(s.upcoming.len() <= 4, "{}", s.upcoming.len());
+        let mut seen = 0;
+        for k in 1..10 {
+            seen = ui.scene(ms(5000 + 17 * k)).upcoming.len();
+        }
+        assert!(seen > s.upcoming.len(), "{seen}");
     }
 
     /// The UI with N.MUSIC picked (out of the after-boot no-source state), pointer at `pointer`.

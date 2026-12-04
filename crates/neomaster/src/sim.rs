@@ -26,6 +26,9 @@ use crate::core::{Core, Event};
 use crate::link::{self, Link};
 use crate::Pc2Device;
 
+/// Images uploaded ahead per frame: about 1.5 ms each on the BM5.
+const PRELOADS: usize = 2;
+
 pub const KEYS: &str = "\
 neomaster --sim keys (after BeoSound5.exe's own keyboard emulation of the panel):
 
@@ -106,6 +109,7 @@ pub fn run(
         // before its second (NEOMASTER_BLEND_GAP_MS).
         let late = flip && std::env::var_os("NEOMASTER_DEADLINE").is_none_or(|v| v != "0");
         let mut deadline = render::pacing::Deadline::new();
+        let preload = std::env::var_os("NEOMASTER_PRELOAD").is_none_or(|v| v != "0");
         let gap_ms = std::env::var("NEOMASTER_BLEND_GAP_MS").ok().and_then(|v| v.parse::<f64>().ok());
         let late_gap = gap_ms.map(|g| Duration::from_secs_f64(g / 1000.0)).unwrap_or(render::pacing::PANEL_REFRESH / 2);
         let mut pacer = if !flip {
@@ -180,6 +184,20 @@ pub fn run(
                 deadline.drawn(t - start);
                 xdone = Some(t);
             }
+            let uploads = renderer.take_uploads();
+            // The frame is done and the vblank is not here yet: time to upload an image a later
+            // frame will need (NEOMASTER_PRELOAD=0 leaves it to that frame).
+            for _ in 0..if preload && serial.is_some() { PRELOADS } else { 0 } {
+                match renderer.preload(&scene.upcoming) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        log::error!("render: {e}");
+                        return;
+                    }
+                }
+            }
+            let ahead = renderer.take_uploads();
             // The other flip buffer is on screen until this frame is: wait for the flip.
             let mut missed = None;
             if let Some(serial) = serial {
@@ -207,6 +225,8 @@ pub fn run(
                     "blended": blended,
                     "damaged_px": renderer.take_damaged(),
                 });
+                v["uploads"] = json!([uploads.images, uploads.convert_us, uploads.send_us]);
+                v["preloads"] = json!([ahead.images, ahead.convert_us, ahead.send_us]);
                 if late {
                     v["planned"] = json!(planned.is_some());
                     v["budget_us"] = json!(deadline.budget().as_micros() as u64);
