@@ -8,6 +8,9 @@ PC2 layers ported (their capture replays pass byte for byte), a panel driver, an
 (i686) and what is ported. The original C++ neomaster is in the git history; the C++ libpc2
 library lives on at [toresbe/libpc2](https://github.com/toresbe/libpc2).
 
+Releases are cut by release-please from Conventional Commit PR titles (`feat:`, `fix:`); see
+[doc/releasing.md](doc/releasing.md).
+
 The goal is to replace the excellent but limited software on the Beosound/Beomaster 5,
 particularly to re-enable Spotify.
 
