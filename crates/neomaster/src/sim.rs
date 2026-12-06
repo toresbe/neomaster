@@ -248,7 +248,13 @@ pub fn run(
         info!("Wheel lab: LEFT / RIGHT cycle the menu wheel's motion models; made-up library, no music, no AirPlay");
         (None, tokio::sync::watch::channel(None).1)
     } else {
-        crate::music::spawn(&rt, true, &startup.settings.music_assistant, event_tx.clone())
+        crate::music::spawn(
+            &rt,
+            true,
+            real_panel || matches!(device, Pc2Device::Usb),
+            &startup.settings.music_assistant,
+            event_tx.clone(),
+        )
     };
     let lib = if music.is_some() { ui::Library::empty() } else { ui::fake::Library::generate() };
     let ui = ui::Ui::with_assets(lib, assets);

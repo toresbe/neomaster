@@ -20,7 +20,7 @@
 //! |---|---|
 //! | `NEOMASTER_PLAYER` | `sendspin` (default): the built-in player; `none`: an external one (Squeezelite), named by `NEOMASTER_MA_PLAYER` |
 //! | `NEOMASTER_SENDSPIN_URL` | MA's Sendspin endpoint (default `ws://<MA host>:8927/sendspin`) |
-//! | `NEOMASTER_PLAYER_ID`, `NEOMASTER_PLAYER_NAME` | the built-in player's id and name in MA |
+//! | `NEOMASTER_PLAYER_ID`, `NEOMASTER_PLAYER_NAME` | the built-in player's id and name in MA (the name is what Spotify Connect shows; default `BeoMaster 5`, or `neomaster --sim (<host>)` for `--sim` without the real panel or PC2) |
 //! | `NEOMASTER_PLAYER_DEVICE` | its ALSA device (`--sim`: `null`, silent, unless set) |
 //! | `NEOMASTER_PLAYER_BUFFER_FRAMES` | its ALSA period in frames (default 2048; `0`: the device's default) |
 //! | `NEOMASTER_DATA_DIR` | where the library mirror, covers and atlas live |
@@ -154,8 +154,10 @@ fn url_host(url: &str) -> &str {
 impl MusicConfig {
     /// From the settings and the environment (see the module docs); `Err` says why there is
     /// no MA.
-    pub fn from_settings(ma: &settings::MusicAssistant, sim: bool) -> Result<MusicConfig, String> {
-        Self::from_parts(ma.url.clone(), ma.token(), ma.player_id.clone(), sim, |k| {
+    /// `on_bm5`: running against the real panel or PC2 (`--sim --panel` / `--usb`), i.e. on the
+    /// BM5 itself, so the player is named like the box.
+    pub fn from_settings(ma: &settings::MusicAssistant, sim: bool, on_bm5: bool) -> Result<MusicConfig, String> {
+        Self::from_parts(ma.url.clone(), ma.token(), ma.player_id.clone(), sim, on_bm5, |k| {
             std::env::var(k).ok().filter(|v| !v.trim().is_empty())
         })
     }
@@ -165,6 +167,7 @@ impl MusicConfig {
         token: Option<String>,
         player_id: String,
         sim: bool,
+        on_bm5: bool,
         get: impl Fn(&str) -> Option<String>,
     ) -> Result<MusicConfig, String> {
         let mut missing = Vec::new();
@@ -181,12 +184,12 @@ impl MusicConfig {
         let sendspin = match get("NEOMASTER_PLAYER").as_deref() {
             None | Some("sendspin") => {
                 let host = hostname();
-                // --sim gets an id and name of its own, so it never takes over the BM5's player
-                let (id, name) = if sim {
-                    (format!("neomaster-sim-{host}"), format!("neomaster --sim ({host})"))
-                } else {
-                    (format!("neomaster-{host}"), "BeoMaster 5".to_string())
-                };
+                // --sim gets an id of its own, so it never takes over the BM5's player. The id
+                // stays as it is under --sim on the BM5 (--panel / --usb): MA keys the player,
+                // and the Spotify Connect plugin bound to it, on the id. The name is what MA
+                // and Spotify Connect show, so on the BM5 it is the box's name.
+                let id = if sim { format!("neomaster-sim-{host}") } else { format!("neomaster-{host}") };
+                let name = if sim && !on_bm5 { format!("neomaster --sim ({host})") } else { "BeoMaster 5".to_string() };
                 Some(SendspinConfig {
                     url: get("NEOMASTER_SENDSPIN_URL").unwrap_or_else(|| format!("ws://{}:8927/sendspin", url_host(&url))),
                     client_id: get("NEOMASTER_PLAYER_ID").unwrap_or(id),
@@ -806,11 +809,12 @@ pub type QueueWatch = watch::Receiver<Option<String>>;
 pub fn spawn(
     rt: &tokio::runtime::Runtime,
     sim: bool,
+    on_bm5: bool,
     ma: &settings::MusicAssistant,
     events: mpsc::UnboundedSender<Event>,
 ) -> (Option<mpsc::UnboundedSender<MusicCmd>>, QueueWatch) {
     let (queue_tx, queue_rx) = watch::channel(None);
-    let cfg = match MusicConfig::from_settings(ma, sim) {
+    let cfg = match MusicConfig::from_settings(ma, sim, on_bm5) {
         Ok(c) => c,
         Err(why) => {
             info!("N.MUSIC: Music Assistant not configured ({why}); browsing a made-up library");
@@ -890,19 +894,46 @@ mod tests {
     #[test]
     fn config_from_the_environment() {
         let t = || Some("t".to_string());
-        assert!(MusicConfig::from_parts("http://ma:8095".into(), None, String::new(), false, vars(&[])).is_err());
-        let c = MusicConfig::from_parts("http://192.168.2.238:8095".into(), t(), String::new(), true, vars(&[("HOME", "/h")]))
-            .unwrap();
+        assert!(MusicConfig::from_parts("http://ma:8095".into(), None, String::new(), false, false, vars(&[])).is_err());
+        let c =
+            MusicConfig::from_parts("http://192.168.2.238:8095".into(), t(), String::new(), true, false, vars(&[("HOME", "/h")]))
+                .unwrap();
         let s = c.sendspin.unwrap();
         assert_eq!(s.url, "ws://192.168.2.238:8927/sendspin");
         assert!(s.client_id.starts_with("neomaster-sim-"), "{}", s.client_id);
+        assert!(s.name.starts_with("neomaster --sim ("), "{}", s.name);
+        // --sim on the BM5 (--panel / --usb): same id, so MA keeps its player, but the box's name
+        let b = MusicConfig::from_parts("http://ma:8095".into(), t(), String::new(), true, true, vars(&[("HOME", "/h")]))
+            .unwrap()
+            .sendspin
+            .unwrap();
+        assert_eq!(b.client_id, s.client_id);
+        assert_eq!(b.name, "BeoMaster 5");
+        let n = MusicConfig::from_parts(
+            "http://ma:8095".into(),
+            t(),
+            String::new(),
+            true,
+            true,
+            vars(&[("NEOMASTER_PLAYER_NAME", "Den")]),
+        )
+        .unwrap();
+        assert_eq!(n.sendspin.unwrap().name, "Den");
         assert_eq!(s.device.as_deref(), Some("null"), "--sim is silent unless told otherwise");
         assert_eq!(c.queue, None);
-        let c = MusicConfig::from_parts("ma:8095".into(), t(), "squeeze1".into(), false, vars(&[("NEOMASTER_PLAYER", "none")]))
-            .unwrap();
+        let c = MusicConfig::from_parts(
+            "ma:8095".into(),
+            t(),
+            "squeeze1".into(),
+            false,
+            false,
+            vars(&[("NEOMASTER_PLAYER", "none")]),
+        )
+        .unwrap();
         assert!(c.sendspin.is_none());
         assert_eq!(c.queue.as_deref(), Some("squeeze1"));
-        assert!(MusicConfig::from_parts("ma".into(), t(), String::new(), false, vars(&[("NEOMASTER_PLAYER", "none")])).is_err());
+        assert!(MusicConfig::from_parts("ma".into(), t(), String::new(), false, false, vars(&[("NEOMASTER_PLAYER", "none")]))
+            .is_err());
     }
 
     #[test]

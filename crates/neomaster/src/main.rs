@@ -151,7 +151,7 @@ fn headless(startup: Startup, debug_cfg: &debug::Config) -> Result<(), Box<dyn s
     impl core::PanelOut for NoPanel {
         fn write(&mut self, _: [u8; 2]) {}
     }
-    let (music, ma_queue) = music::spawn(&rt, false, &startup.settings.music_assistant, event_tx.clone());
+    let (music, ma_queue) = music::spawn(&rt, false, true, &startup.settings.music_assistant, event_tx.clone());
     let lib = if music.is_some() { ui::Library::empty() } else { ui::fake::Library::generate() };
     let ui = ui::Ui::new(lib);
     let link = Link::new(link::Config::from_settings(&startup.settings));
