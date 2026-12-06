@@ -77,6 +77,8 @@ pub fn payload_type_name(p: u8) -> Option<&'static str> {
         STANDBY_2 => "STANDBY_2",
         BUS_RELEASED => "BUS_RELEASED",
         IR_SIMUL_LOW => "IR_SIMUL_LOW",
+        RECORD_STATUS => "RECORD_STATUS",
+        RECORD_COMMAND => "RECORD_COMMAND",
         LOCAL_SOURCE => "LOCAL_SOURCE",
         PROGRAMMING_STATUS => "PROGRAMMING_STATUS",
         LINK_CONNECT_0 => "LINK_CONNECT_0",
@@ -124,6 +126,10 @@ pub mod payload_type {
     pub const BUS_RELEASED: u8 = 0x1c;
     /// B&O: IR_SIMUL_LOW (a simulated Beo4 key press on another node)
     pub const IR_SIMUL_LOW: u8 = 0x20;
+    /// no B&O debug name; decompiled: the STATUS answer to [`RECORD_COMMAND`] (see [`super::record`])
+    pub const RECORD_STATUS: u8 = 0x24;
+    /// B&O (log text): RECORD_COMMAND_1, a room asks the master to record its source
+    pub const RECORD_COMMAND: u8 = 0x25;
     /// no B&O name; observed: what a master plays locally
     pub const LOCAL_SOURCE: u8 = 0x30;
     /// B&O: PROGRAMMING_STATUS (the clock broadcast) [CLOCK]
@@ -550,6 +556,12 @@ pub mod pri_system {
 /// `0a 00 03 hh mm ss 00 DD MM YY <ClockPriority>`.
 pub mod clock {
     pub const SUBTYPE: u8 = 11;
+    /// REQUEST PROGRAMMING_STATUS, empty: "send me your clock". Decompiled: FUN_042259ac sends it
+    /// to ALL; the clock receiver (0x4225af4) answers one addressed to it with the broadcast
+    /// payload, to the requester.
+    pub const SUBTYPE_REQUEST: u8 = 0x10;
+    /// Index of the ClockPriority byte in the payload (the last one).
+    pub const PRIORITY_INDEX: usize = 10;
     /// TODO: constant in BeoIpcML
     pub const BYTE0: u8 = 0x0a;
     /// TODO: constant
@@ -624,16 +636,64 @@ pub mod standby {
     pub fn leave_audio() -> Vec<u8> {
         vec![link::ON, link::OFF]
     }
+
+    /// A listener's answer to its master's LINK_CONNECT_STATUS DISCONNECTED_SIGNAL: STANDBY_0
+    /// subtype 3 `<audio> <video> <reason>`. Decompiled (FUN_04229034, "fCloseLinkInRelToDevTypA"):
+    /// the three bytes are the notice's payload bytes 4, 5 and 6 (its link flags and its mode,
+    /// 02 in every capture, so rooms answer `01 00 02`). When the new source is one of the BM5's
+    /// own (N.MUSIC, N.RADIO, PC) the reason is 01 instead ("Due to 97242"), and with both link
+    /// flags 00 it sets the audio flag ("Dr.Panic - We simply put AUDIOLINK_1 into telegram!").
+    pub fn soft_standby_answer(notice: &[u8], own_new_source: bool) -> Vec<u8> {
+        let mut audio = notice.get(4).copied().unwrap_or(link::ON);
+        let video = notice.get(5).copied().unwrap_or(link::OFF);
+        let reason = if own_new_source { reason::STANDBY } else { notice.get(6).copied().unwrap_or(reason::CLOSE_AUDIO_LINK) };
+        if audio == link::OFF && video == link::OFF {
+            audio = link::ON;
+        }
+        vec![audio, video, reason]
+    }
 }
 
 /// 0x1C (bus released). No B&O name. COMMAND payload: 01 [nodes...]. Decompiled: FUN_04225010
-/// sends subtype 1 with 01 followed by a list of nodes (a video master sent "01 04" while node 04
-/// was listening). A BeoSound 3000 sent subtype 2 with just "01", which is what we copy.
+/// sends subtype 1 with 01 followed by the nodes in its link log (its listeners) when it clears
+/// the log for the other master (TLinkLog clear, 0x4224bcc); a video master sent "01 04" while
+/// node 04 was listening. The receiving master adopts those nodes as listeners of its new source
+/// (BeoIpcML: source select state 6, event 12, which also drops C0/C1 from the list). BeoIpcML
+/// only accepts subtype 1 with byte 0 = 01. A BeoSound 3000 sent subtype 2 with just "01".
 pub mod bus_released {
     pub const SUBTYPE_WITH_NODES: u8 = 1;
     pub const SUBTYPE_BS3000: u8 = 2;
     /// TODO: constant
     pub const BYTE0: u8 = 0x01;
+
+    /// `01 <listener nodes...>`, as BeoIpcML builds it
+    pub fn with_nodes(nodes: impl IntoIterator<Item = u8>) -> Vec<u8> {
+        let mut p = vec![BYTE0];
+        p.extend(nodes);
+        p
+    }
+    /// The rooms a subtype-1 payload hands over (`None` if it is not that form)
+    pub fn handed_over(subtype: u8, payload: &[u8]) -> Option<Vec<u8>> {
+        if subtype != SUBTYPE_WITH_NODES || payload.first() != Some(&BYTE0) {
+            return None;
+        }
+        Some(payload[1..].iter().copied().filter(|&n| n != super::node::VIDEO_MASTER && n != super::node::AUDIO_MASTER).collect())
+    }
+}
+
+/// RECORD_COMMAND (REQUEST 0x25) and its answer (STATUS 0x24). Decompiled from the audio
+/// master's receive handler (TPCMLmaster, 0x423163b): it logs "RECORD_COMMAND_1 received.
+/// Replying RECORDING_IMPOSSIBLE" and answers subtype 1 requests of 2+ bytes with
+/// `01 <request byte 1> <request byte 2> 20`, subtype 4. TODO: what the bytes mean.
+pub mod record {
+    pub const SUBTYPE_REQUEST: u8 = 1;
+    pub const SUBTYPE_IMPOSSIBLE: u8 = 4;
+    pub const IMPOSSIBLE_BYTE0: u8 = 0x01;
+    pub const IMPOSSIBLE_BYTE3: u8 = 0x20;
+
+    pub fn impossible(request: &[u8]) -> Vec<u8> {
+        vec![IMPOSSIBLE_BYTE0, request.get(1).copied().unwrap_or(0), request.get(2).copied().unwrap_or(0), IMPOSSIBLE_BYTE3]
+    }
 }
 
 /// LOCK_MANAGER (0x5C): the bus lock (B&O: "function key", class TFunctionKey). Decompiled:

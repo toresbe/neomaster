@@ -246,8 +246,9 @@ fn handover_video_master_takes_the_bus() {
     am.handle(&mut host, &claim, at(3.2));
     assert_eq!(am.state(), BusState::Idle);
     assert!(!host.distributing);
-    // BS3000: c0 c1 01 0a 00 00 00 1c 01 02 01
-    assert!(sent_contains(&host, &[0xc0, 0xc1, 0x01, 0x0a, 0x00, 0x00, 0x00, 0x1c, 0x01, 0x02, 0x01]));
+    // BeoIpcML (0x4224bcc / 0x4225010): 0x1C subtype 1 with the rooms that listened (04). The
+    // BeoSound 3000 sent subtype 2 with no list (c0 c1 01 0a 00 00 00 1c 01 02 01).
+    assert!(sent_contains(&host, &[0xc0, 0xc1, 0x01, 0x0a, 0x00, 0x00, 0x00, 0x1c, 0x02, 0x01, 0x01, 0x04]));
 }
 
 /// A room wants N.MUSIC while the video master plays TV on the bus (capture §8, 04:02:32)
@@ -464,4 +465,156 @@ fn refuses_when_the_video_masters_audio_link_is_locked() {
     assert_eq!(am.state(), BusState::Idle);
     assert!(!host.distributing);
     assert_eq!(host.stops, 1);
+}
+
+// ---- Stock BeoIpcML behaviour found in the Masterlink audit (2026-12-06)
+
+/// Listening to the video master's TV (0x0b), as in replays_taking_bus_back_from_video_master
+fn listening_to_tv() -> (AudioMaster, FakeHost) {
+    let (mut am, mut host) = am_2018();
+    am.listen_to_video_source(&mut host, 0x0b, at(0.0));
+    let confirm =
+        incoming(&[0xc1, 0xc0, 0x01, 0x14, 0x00, 0x00, 0x00, 0x44, 0x07, 0x05, 0x02, 0x0b, 0x00, 0x02, 0x01, 0x00, 0x00]);
+    am.handle(&mut host, &confirm, at(1.0));
+    assert_eq!(am.state(), BusState::ListeningToVm);
+    assert!(host.listening);
+    host.sent.clear();
+    (am, host)
+}
+
+/// LINK_CONNECT_STATUS subtype 7 from the VM: "02 <src> 00 02 <audio> <video> <reason> .. <new src>"
+fn vm_disconnected(src: u8, new_src: u8) -> Telegram {
+    incoming(&[
+        0xc1, 0xc0, 0x01, 0x14, 0x00, 0x00, 0x00, 0x44, 0x0d, 0x07, 0x02, src, 0x00, 0x02, 0x01, 0x00, 0x03, 0x01, 0x00, 0x00,
+        0x00, 0x03, new_src,
+    ])
+}
+
+/// The VM moves from TV to another of its sources: answer with the soft standby (reason kept,
+/// TMLgenericDevice 0x4229034) and close the link.
+#[test]
+fn vm_disconnected_gets_soft_standby_answer() {
+    let (mut am, mut host) = listening_to_tv();
+    am.handle(&mut host, &vm_disconnected(0x0b, 0x2a), at(5.0));
+    assert_eq!(host.sent.len(), 1);
+    assert_eq!(strip(&host.sent[0]), [0xc0, 0xc1, 0x01, 0x0a, 0x00, 0x00, 0x00, 0x10, 0x03, 0x03, 0x01, 0x00, 0x03]);
+    assert!(!host.listening);
+    assert_eq!(am.state(), BusState::Idle);
+}
+
+/// When the new source is one of ours (N.MUSIC, N.RADIO, PC), the reason becomes 01
+#[test]
+fn vm_disconnected_to_our_source_answers_standby_reason() {
+    let (mut am, mut host) = listening_to_tv();
+    am.handle(&mut host, &vm_disconnected(0x0b, 0x7a), at(5.0));
+    assert_eq!(strip(&host.sent[0]), [0xc0, 0xc1, 0x01, 0x0a, 0x00, 0x00, 0x00, 0x10, 0x03, 0x03, 0x01, 0x00, 0x01]);
+}
+
+/// A status about a source we did not ask for changes nothing
+#[test]
+fn vm_status_for_other_source_is_ignored() {
+    let (mut am, mut host) = listening_to_tv();
+    am.handle(&mut host, &vm_disconnected(0x2a, 0x0b), at(5.0));
+    assert!(host.sent.is_empty());
+    assert!(host.listening);
+    assert_eq!(am.state(), BusState::ListeningToVm);
+}
+
+/// LINK_CONNECT_STATUS subtype 9 (refusal) does not count as a connect
+#[test]
+fn vm_refusal_is_not_a_connect() {
+    let (mut am, mut host) = am_2018();
+    am.listen_to_video_source(&mut host, 0x0b, at(0.0));
+    let refused = incoming(&[0xc1, 0xc0, 0x01, 0x14, 0x00, 0x00, 0x00, 0x44, 0x06, 0x09, 0x02, 0x0b, 0x00, 0x02, 0x00, 0x20]);
+    am.handle(&mut host, &refused, at(1.0));
+    assert!(!host.listening);
+    assert_ne!(am.state(), BusState::ListeningToVm);
+}
+
+/// A listener's STANDBY_0 subtype 3 "01 00 01" (reason standby): the room leaves (job 6)
+#[test]
+fn listener_standby_0_leaves() {
+    let (mut am, mut host) = am_2018();
+    let req = incoming(&[0xc1, 0x04, 0x01, 0x0b, 0x00, 0x00, 0x00, 0x45, 0x07, 0x01, 0x02, 0x8d, 0x00, 0x02, 0x01, 0x00, 0x00]);
+    am.handle(&mut host, &req, at(10.0));
+    am.tick(&mut host, at(12.0));
+    assert_eq!(am.state(), BusState::Distributing);
+    // reason 02 (soft standby answer): the room stays
+    let soft = incoming(&[0xc1, 0x04, 0x01, 0x0a, 0x00, 0x00, 0x00, 0x10, 0x03, 0x03, 0x01, 0x00, 0x02]);
+    am.handle(&mut host, &soft, at(13.0));
+    assert_eq!(am.listeners(), &BTreeSet::from([0x04]));
+    let leave = incoming(&[0xc1, 0x04, 0x01, 0x0a, 0x00, 0x00, 0x00, 0x10, 0x03, 0x03, 0x01, 0x00, 0x01]);
+    am.handle(&mut host, &leave, at(14.0));
+    assert!(am.listeners().is_empty());
+    assert!(!host.distributing);
+}
+
+/// BeoIpcML only takes over on 0x1C subtype 1 "01 <rooms>"; anything else waits for the timeout
+#[test]
+fn bus_released_without_room_list_waits_for_timeout() {
+    let (mut am, mut host) = am_2018();
+    let req = incoming(&[0xc1, 0x04, 0x01, 0x0b, 0x00, 0x00, 0x00, 0x45, 0x07, 0x01, 0x02, 0x7a, 0x00, 0x02, 0x01, 0x00, 0x00]);
+    am.handle(&mut host, &req, at(0.0));
+    let li = incoming(&[0xc1, 0xc0, 0x01, 0x14, 0x00, 0x00, 0x00, 0x04, 0x03, 0x04, 0x02, 0x01, 0x01]);
+    am.handle(&mut host, &li, at(0.03));
+    let busy = incoming(&[0xc1, 0xc0, 0x01, 0x14, 0x00, 0x00, 0x00, 0x08, 0x05, 0x06, 0x02, 0x01, 0x00, 0x0b, 0x01]);
+    am.handle(&mut host, &busy, at(0.08));
+    let notice = incoming(&[
+        0xc1, 0xc0, 0x01, 0x14, 0x00, 0x00, 0x00, 0x44, 0x0d, 0x07, 0x02, 0x0b, 0x00, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x7a,
+    ]);
+    am.handle(&mut host, &notice, at(0.25));
+    let v2 = incoming(&[0xc1, 0xc0, 0x01, 0x0a, 0x00, 0x00, 0x00, 0x1c, 0x01, 0x02, 0x01]);
+    am.handle(&mut host, &v2, at(0.27));
+    assert_eq!(am.state(), BusState::Arbitrating);
+    am.tick(&mut host, at(2.5));
+    assert_eq!(am.state(), BusState::Distributing);
+}
+
+/// A clock with a higher ClockPriority (last byte) stops our broadcast (0x4225af4)
+#[test]
+fn higher_priority_clock_stops_ours() {
+    let (mut am, mut host) = am_2018();
+    am.start(&mut host, at(0.0));
+    let lower = incoming(&[
+        0x80, 0xc0, 0x01, 0x14, 0x00, 0x00, 0x00, 0x40, 0x0b, 0x0b, 0x0a, 0x00, 0x03, 0x14, 0x42, 0x28, 0x00, 0x25, 0x12, 0x18,
+        0x01,
+    ]);
+    am.handle(&mut host, &lower, at(1.0));
+    assert!(am.is_clock_master());
+    let higher = incoming(&[
+        0x80, 0xc0, 0x01, 0x14, 0x00, 0x00, 0x00, 0x40, 0x0b, 0x0b, 0x0a, 0x00, 0x03, 0x14, 0x42, 0x28, 0x00, 0x25, 0x12, 0x18,
+        0x05,
+    ]);
+    am.handle(&mut host, &higher, at(2.0));
+    assert!(!am.is_clock_master());
+    host.sent.clear();
+    am.tick(&mut host, at(431.0));
+    assert!(host.sent.is_empty());
+}
+
+/// REQUEST PROGRAMMING_STATUS subtype 0x10 to us: answer with our clock (0x42257a0)
+#[test]
+fn clock_request_is_answered() {
+    let (mut am, mut host) = am_2018();
+    let req = incoming(&[0xc1, 0x04, 0x01, 0x0b, 0x00, 0x00, 0x00, 0x40, 0x00, 0x10]);
+    am.handle(&mut host, &req, at(1.0));
+    assert_eq!(host.sent.len(), 1);
+    assert_eq!(
+        strip(&host.sent[0]),
+        [
+            0x04, 0xc1, 0x01, 0x14, 0x00, 0x00, 0x00, 0x40, 0x0b, 0x0b, 0x0a, 0x00, 0x03, 0x14, 0x42, 0x28, 0x00, 0x25, 0x12,
+            0x18, 0x02
+        ]
+    );
+}
+
+/// REQUEST RECORD_COMMAND subtype 1: "RECORDING_IMPOSSIBLE", STATUS 0x24 v4 "01 p1 p2 20"
+#[test]
+fn record_command_is_refused() {
+    let (mut am, mut host) = am_2018();
+    let req = incoming(&[0xc1, 0x04, 0x01, 0x0b, 0x00, 0x00, 0x00, 0x25, 0x03, 0x01, 0x01, 0x7a, 0x05]);
+    am.handle(&mut host, &req, at(1.0));
+    assert_eq!(host.sent.len(), 1);
+    assert_eq!(strip(&host.sent[0]), [0x04, 0xc1, 0x01, 0x14, 0x00, 0x00, 0x00, 0x24, 0x04, 0x04, 0x01, 0x7a, 0x05, 0x20]);
 }
