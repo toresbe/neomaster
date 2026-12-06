@@ -296,8 +296,11 @@ pub mod link_connect {
         pub const CONNECTED: u8 = 5;
         /// LINK_CONNECT_STATUS; inferred: B&O's DISCONNECTED_SIGNAL (source changed / given up)
         pub const DISCONNECTED: u8 = 7;
-        /// LINK_CONNECT_STATUS with a 16-bit value; TODO
-        pub const STATUS_9: u8 = 9;
+        /// LINK_CONNECT_STATUS: "I can't give you that source", with a 16-bit reason (see
+        /// [`super::refused`]). A BeoSound 3000 audio master answered a room's CONNECT for a
+        /// source it lacks (8e, the Beo4 CD2/Join key) with `02 8e 00 02 00 20` (HA MLGW log,
+        /// 6 Dec 2026, six times); the room then stayed off and sent nothing more.
+        pub const REFUSED: u8 = 9;
     }
 
     /// Payload byte 0 (decompiled: the 0x45 builder sets 02 together with the audio-link flag and
@@ -363,6 +366,26 @@ pub mod link_connect {
         let mut p = head(src);
         p.extend_from_slice(&[mode as u8, if wanted_form { WANTED_FORM_BYTE7 } else { 0x00 }, 0x00, 0x00, 0x00, byte11, second]);
         p
+    }
+    /// Reasons in the refusal's last two bytes (big-endian). Decompiled from BeoIpcML.exe 7.04:
+    /// its LINK_CONNECT_STATUS builder (0x4230ae0) writes subtype 9 as `02 <src> 00 02` and then
+    /// a 16-bit parameter, high byte first, in place of the link flags. It has two callers.
+    pub mod refusal {
+        /// The LINK_CONNECT_COMMAND handler (0x4231726) asks whether it has a device for the
+        /// source; when not, it logs "** We dont administer device to distribute" and refuses
+        /// with 0x0020. This is what the BeoSound 3000 sent for 8e.
+        pub const NO_SUCH_SOURCE: u16 = 0x0020;
+        /// The audio master's source select (0x4231f68; state LinkLogQuery, event
+        /// LinkLogReady) refuses with 0x0060 when the link log it fetched from the video master
+        /// shows a source on the audio link with its RecordLock set, i.e. an AUDIO_BUS busy
+        /// answer `02 01 01 <src>` ([`crate::protocol::audio_bus::RECORD_LOCK_ON`]). Unlocked, it
+        /// asks for a change instead. Not sent to its own "fake listener" node (fe).
+        pub const LINK_LOCKED: u16 = 0x0060;
+    }
+    /// LINK_CONNECT_STATUS (subtype [`signal::REFUSED`]), 6 bytes: `02 <src> 00 02 <reason:2>`.
+    pub fn refused(src: u8, reason: u16) -> Vec<u8> {
+        let r = reason.to_be_bytes();
+        vec![link_type::AUDIO, src, BYTE2, BYTE3, r[0], r[1]]
     }
     /// LINK_CONNECT_STATUS (subtype disconnected) to a listener: "<old> is gone, now <new>".
     pub fn changed(old_src: u8, new_src: u8) -> Vec<u8> {
