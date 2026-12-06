@@ -36,3 +36,6 @@
 
 # Rust
 /target
+
+# tools/image: drop-in directories (etc/*.d) are not make dependency files
+!tools/image/rootfs/**/*.d/

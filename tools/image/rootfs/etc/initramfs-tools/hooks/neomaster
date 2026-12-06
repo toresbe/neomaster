@@ -1,0 +1,9 @@
+#!/bin/sh
+# Tools the neomaster init-bottom script needs: grow and check the data partition.
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case $1 in prereqs) prereqs; exit 0 ;; esac
+. /usr/share/initramfs-tools/hook-functions
+for b in /sbin/sfdisk /usr/bin/partx /sbin/e2fsck /sbin/resize2fs; do
+  copy_exec "$b"
+done

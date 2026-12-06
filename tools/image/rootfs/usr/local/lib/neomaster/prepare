@@ -1,0 +1,58 @@
+#!/bin/sh
+# nm-prepare.service: get things ready for neomaster.
+#
+# 1. The owner's neomaster.env from the stick's NEOMASTER partition (/boot), with Windows line
+#    endings removed, to /run/nm-prepare/owner.env.
+# 2. B&O's font and images: look through the NTFS partitions (the BM5's internal Windows disk)
+#    for BeoFont.ttf, mount that partition read-only at /mnt/bm5-win, and point neomaster at it.
+#    Nothing is ever written there: ntfs-3g with ro. The image ships none of B&O's files.
+# 3. If neomaster has no settings file yet, make one from the stock software's settings in the
+#    Windows registry (import-stock-settings): Masterlink role, AM option, delay, IR timeout and
+#    so on carry over. Done once; after that the panel's settings are the ones kept.
+mkdir -p /run/nm-prepare
+OUT=/run/nm-prepare
+
+if [ -f /boot/neomaster.env ]; then
+  tr -d '\r' < /boot/neomaster.env > $OUT/owner.env
+  chgrp neomaster $OUT/owner.env
+  chmod 640 $OUT/owner.env
+fi
+
+MNT=/mnt/bm5-win
+has_assets() {
+  for f in "$MNT/WINDOWS/Fonts/BeoFont.ttf" "$MNT/Windows/Fonts/BeoFont.ttf" \
+           "$MNT/Program Files/Bang & Olufsen/BeoMaster 5"; do
+    [ -e "$f" ] && return 0
+  done
+  return 1
+}
+found=
+if mountpoint -q $MNT; then
+  has_assets && found=1
+else
+  for dev in $(blkid -o device -t TYPE=ntfs 2>/dev/null); do
+    if mount -t ntfs-3g -o ro,nosuid,nodev,noexec "$dev" $MNT 2>/dev/null; then
+      if has_assets; then
+        echo "stock UI assets on $dev (read-only at $MNT)"
+        found=1
+        break
+      fi
+      umount $MNT
+    fi
+  done
+fi
+if [ -z "$found" ]; then
+  echo "no stock UI assets found: neomaster uses its bundled font and images"
+  exit 0
+fi
+echo "NEOMASTER_STOCK_ASSETS=$MNT" > $OUT/assets.env
+
+SETTINGS=/data/neomaster/.config/neomaster/settings.toml
+DONE=/data/neomaster/.config/neomaster/.stock-settings-imported
+if [ ! -e "$SETTINGS" ] && [ ! -e "$DONE" ]; then
+  if /usr/local/lib/neomaster/import-stock-settings $MNT "$SETTINGS"; then
+    chown -R neomaster:neomaster /data/neomaster/.config
+  fi
+  mkdir -p "$(dirname "$DONE")" && touch "$DONE" && chown neomaster:neomaster "$DONE"
+fi
+exit 0

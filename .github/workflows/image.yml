@@ -1,0 +1,126 @@
+name: USB image
+
+# Builds the bootable USB image for the BeoMaster 5 (tools/image), boots it in QEMU, and uploads
+# it as an artifact. A tag v* also attaches it to a GitHub release.
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+    paths: ["tools/image/**", "drivers/openchrome/**", "tools/udev/**", ".github/workflows/image.yml"]
+  pull_request:
+    paths: ["tools/image/**", "drivers/openchrome/**", "tools/udev/**", ".github/workflows/image.yml"]
+  workflow_dispatch:
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: write   # for releases on tags
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # git describe names the image
+
+      - name: Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/i686-docker/cargo-home/registry
+            target/i686-docker/cargo-home/git
+            target/i686-docker/release
+          key: image-neomaster-i686-${{ hashFiles('Cargo.lock', 'crates/**') }}
+          restore-keys: image-neomaster-i686-
+
+      - name: Driver cache (openchrome .deb, via_agpring.ko)
+        # build.sh keeps them per kernel version and patch set, and skips the builder chroot on a
+        # hit. A new entry is saved each run, so a kernel update is cached from the next run on.
+        # Caches are per branch (a PR's runs see its own and master's, not a workflow_dispatch run's).
+        uses: actions/cache@v4
+        with:
+          path: driver-cache
+          key: image-drivers-${{ hashFiles('drivers/openchrome/**') }}-${{ github.run_id }}
+          restore-keys: image-drivers-${{ hashFiles('drivers/openchrome/**') }}-
+
+      - name: Start the neomaster build (i686, in a Debian bookworm container, in the background)
+        # The same as tools/deploy/deploy.sh --build docker: built against bookworm's glibc and
+        # libraries, which the image has. It runs while debootstrap does; build.sh waits for it
+        # (NEOMASTER_WAIT) before it installs the binary.
+        run: |
+          mkdir -p target/i686-docker/release
+          rm -f target/i686-docker/release/neomaster.status   # the cache may have an old one
+          nohup sh -c '
+            printf "FROM --platform=linux/386 rust:1-bookworm\nRUN apt-get update && apt-get install -y --no-install-recommends libasound2-dev libturbojpeg0-dev pkg-config && rm -rf /var/lib/apt/lists/*\n" \
+              | docker build -q --platform linux/386 -t neomaster-i686-build - \
+            && docker run --rm --platform linux/386 --user "$(id -u):$(id -g)" -v "$PWD:/src" -w /src \
+              -e CARGO_HOME=/src/target/i686-docker/cargo-home -e CARGO_TARGET_DIR=/src/target/i686-docker \
+              neomaster-i686-build cargo build --release -p neomaster
+            echo $? > target/i686-docker/release/neomaster.status' > target/i686-docker/build.log 2>&1 &
+
+      - name: Install image tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends debootstrap debian-archive-keyring squashfs-tools \
+            grub-pc-bin dosfstools fdisk e2fsprogs xz-utils mtools qemu-system-x86 file
+
+      - name: Build the image
+        run: |
+          sudo NEOMASTER_WAIT=900 DRIVER_CACHE="$PWD/driver-cache" tools/image/build.sh \
+            --neomaster target/i686-docker/release/neomaster --out out --work /var/tmp/nm-image \
+            || { echo "---- neomaster build log"; tail -40 target/i686-docker/build.log; exit 1; }
+          sudo chown -R "$(id -u):$(id -g)" out driver-cache
+
+      - name: neomaster build log
+        if: always()
+        run: cat target/i686-docker/build.log || true
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          ls -l /dev/kvm || echo "no KVM: QEMU runs without acceleration"
+
+      - name: Boot it in QEMU
+        run: tools/image/qemu-test.sh "$(cat out/LATEST)" --out out/qemu-test --timeout 600
+
+      - name: Screenshot in the log
+        # Artifacts need a download; this lets the screenshot be read from the job log as well.
+        if: always()
+        run: |
+          [ -s out/qemu-test/screen.png ] || exit 0
+          echo "---- BEGIN screen.png base64"; base64 -w 0 out/qemu-test/screen.png; echo; echo "---- END screen.png base64"
+
+      - name: Upload the image
+        uses: actions/upload-artifact@v4
+        with:
+          name: neomaster-bm5-image
+          path: |
+            out/*.img.xz
+            out/*.img.xz.sha256
+          compression-level: 0
+
+      - name: Upload the QEMU test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-test
+          path: |
+            out/qemu-test/screen.png
+            out/qemu-test/serial.txt
+            out/qemu-test/serial.log
+          if-no-files-found: ignore
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # release-please may have made the release already (and dispatched this run for its tag):
+        # then the image is added to it; otherwise the release is made here.
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" out/*.img.xz out/*.img.xz.sha256 --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" out/*.img.xz out/*.img.xz.sha256 \
+              --title "neomaster $GITHUB_REF_NAME for the BeoMaster 5" --notes-file tools/image/RELEASE.md
+          fi
