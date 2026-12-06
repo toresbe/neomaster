@@ -214,9 +214,12 @@ fn startup_as_link_source() {
     let h = Harness::link_source();
     // F1, ML START with the source center default address 0x29, F6 option for configuration 7
     assert_eq!(h.sim.commands()[..3], [vec![0xf1], vec![0x80, 0x29, 0x00], vec![0xf6, 0x10, 0x80, 0x80, 0x83, 0x07, 0x00, 0x00]]);
-    // the idle SOURCE_STATUS, as the BM5 announces itself (LIVE_KITCHEN_AND_STANDBY, 21.924 s)
+    // LINK_INFO from node 02 to the video master, then the audio master (2 Dec 2026 stock
+    // capture), then the idle SOURCE_STATUS, as the BM5 announces itself
+    // (LIVE_KITCHEN_AND_STANDBY, 21.924 s)
     let idle = sc_vectors::LIVE_KITCHEN_AND_STANDBY.last().unwrap().bytes.to_vec();
-    assert_eq!(h.sent(true), vec![idle]);
+    let probe = |dest: u8| vec![dest, 0x02, 0x01, 0x0b, 0x00, 0x00, 0x00, 0x04, 0x03, 0x04, 0x0a, 0x01, 0x00];
+    assert_eq!(h.sent(true), vec![probe(0xc0), probe(0xc1), idle]);
 }
 
 #[test]
