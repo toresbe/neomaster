@@ -109,8 +109,54 @@ fn idle_status_only_after_delay_and_without_local_playback() {
     sc.handle(&mut host, &stop, at(0.0));
     sc.tick(&mut host, at(1.0));
     assert_eq!(host.sent.len(), 0);
-    sc.tick(&mut host, at(2.1));
+    sc.tick(&mut host, at(3.2));
+    assert_eq!(host.sent.len(), 0);
+    sc.tick(&mut host, at(3.4));
     assert_eq!(host.sent.len(), 1); // idle SOURCE_STATUS 47
+}
+
+/// The audio master releases our source (STANDBY_1, dest_src 7a): the stock BM5 sent the idle
+/// status 3.3 s later (2 Dec 2026, 13:18:14.3 -> 13:18:17.6)
+#[test]
+fn release_announces_idle_later() {
+    let mut host = mlgw_host();
+    let mut sc = SourceCenter::new();
+    distribute(&mut sc, &mut host, 0x7a);
+    // captured: c2 c1 01 0a 7a 00 00 11 00 02
+    let release = incoming(&[0xc2, 0xc1, 0x01, 0x0a, 0x7a, 0x00, 0x00, 0x11, 0x00, 0x02]);
+    sc.handle(&mut host, &release, at(0.0));
+    assert!(!sc.distributing());
+    sc.tick(&mut host, at(3.2));
+    assert_eq!(host.sent.len(), 0);
+    sc.tick(&mut host, at(3.4));
+    assert_eq!(host.sent.len(), 1);
+    assert_eq!(host.sent[0][5], 0x47);
+}
+
+/// No idle status while something plays here
+#[test]
+fn release_with_local_playback_announces_nothing() {
+    let mut host = mlgw_host();
+    let mut sc = SourceCenter::new();
+    sc.set_local_playback(true);
+    distribute(&mut sc, &mut host, 0x7a);
+    let release = incoming(&[0xc2, 0xc1, 0x01, 0x0a, 0x7a, 0x00, 0x00, 0x11, 0x00, 0x02]);
+    sc.handle(&mut host, &release, at(0.0));
+    sc.tick(&mut host, at(10.0));
+    assert!(host.sent.is_empty());
+}
+
+/// Startup as the stock BM5 (2 Dec 2026, 11:27:37.9): LINK_INFO from node 02 to the video
+/// master, then the audio master, then the idle status
+#[test]
+fn startup_probes_both_masters() {
+    let mut host = mlgw_host();
+    let mut sc = SourceCenter::new();
+    sc.start(&mut host, at(0.0));
+    assert_eq!(host.sent.len(), 3);
+    assert_eq!(host.sent[0], [0xc0, 0x02, 0x01, 0x0b, 0x00, 0x00, 0x00, 0x04, 0x03, 0x04, 0x0a, 0x01, 0x00]);
+    assert_eq!(host.sent[1], [0xc1, 0x02, 0x01, 0x0b, 0x00, 0x00, 0x00, 0x04, 0x03, 0x04, 0x0a, 0x01, 0x00]);
+    assert_eq!(host.sent[2][5], 0x47);
 }
 
 /// SOURCE_CONNECT short form: byte 2 is a channel/track number (decompiled, 0x42339c4). The

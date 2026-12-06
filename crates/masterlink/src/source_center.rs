@@ -26,7 +26,6 @@ use crate::Time;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Announce {
-    Nothing,
     IdleLater,
     Stopped,
 }
@@ -45,8 +44,10 @@ pub struct SourceCenter {
 }
 
 impl SourceCenter {
-    /// observed ~2 s
-    pub const IDLE_STATUS_DELAY: Duration = Duration::from_millis(2000);
+    /// The stock BM5 in this role sent the idle status 3.3 s after the audio master's STANDBY_0 or
+    /// STANDBY_1 (2 Dec 2026 capture: 13:15:38.7 -> 41.97, 13:18:14.3 -> 17.6). Older captures
+    /// showed ~2 s.
+    pub const IDLE_STATUS_DELAY: Duration = Duration::from_millis(3300);
     /// How long [`SourceCenter::all_standby`] waits for the bus lock (as `AudioMaster`'s firmware
     /// lock mode).
     pub const LOCK_TIMEOUT: Duration = Duration::from_millis(2000);
@@ -121,9 +122,28 @@ impl SourceCenter {
         ));
     }
 
-    /// Startup: broadcast our idle SOURCE_STATUS.
+    /// Startup, as the stock BM5 in this role (2 Dec 2026 capture, 11:27:37): REQUEST LINK_INFO
+    /// from the PC2's room node to the video master, then to the audio master, then our idle
+    /// SOURCE_STATUS. The answers need no action.
     pub fn start(&mut self, host: &mut dyn Host, _now: Time) {
+        for master in [node::VIDEO_MASTER, node::AUDIO_MASTER] {
+            Self::send_link_info_request(host, master);
+        }
         Self::send_status_idle(host);
+    }
+
+    /// REQUEST LINK_INFO "0a 01 00" from node 0x02 (as a link room)
+    fn send_link_info_request(host: &mut dyn Host, dest: u8) {
+        host.send_telegram(Self::make(
+            dest,
+            tt::REQUEST,
+            pt::LINK_INFO,
+            ml::link_info::SUBTYPE,
+            ml::link_info::request(ml::link_info::node_kind::LINK_ROOM, Self::SYSTEM_CONFIGURATION),
+            0,
+            0,
+            node::PC2_ROOM,
+        ));
     }
 
     /// Call periodically: the delayed idle status after a source is stopped, and the bus lock
@@ -170,16 +190,7 @@ impl SourceCenter {
         if self.all_standby_due.is_some() || self.master_present_due.is_some() {
             return;
         }
-        host.send_telegram(Self::make(
-            node::AUDIO_MASTER,
-            tt::REQUEST,
-            pt::LINK_INFO,
-            ml::link_info::SUBTYPE,
-            ml::link_info::request(ml::link_info::node_kind::LINK_ROOM, Self::SYSTEM_CONFIGURATION),
-            0,
-            0,
-            node::PC2_ROOM,
-        ));
+        Self::send_link_info_request(host, node::AUDIO_MASTER);
         self.master_present_due = Some(now + Self::MASTER_PRESENT_TIMEOUT);
     }
 
@@ -233,9 +244,9 @@ impl SourceCenter {
     }
 
     /// Observed (live captures): "all standby" (STANDBY_1 to ALL) -> the stopped SOURCE_STATUS,
-    /// then idle; STANDBY_0 for our source -> idle SOURCE_STATUS ~2 s later (unless asked for
-    /// another source meanwhile, or something plays locally); STANDBY_1 for one source -> nothing
-    /// announced.
+    /// then idle; STANDBY_0 or STANDBY_1 for our source -> idle SOURCE_STATUS 3.3 s later (unless
+    /// asked for another source meanwhile, or something plays locally). The 2 Dec 2026 stock
+    /// capture showed the idle status after a STANDBY_1 release too (13:18:14 -> 13:18:17).
     fn stop(&mut self, host: &mut dyn Host, announce: Announce, now: Time) {
         if self.source == 0 {
             return;
@@ -335,7 +346,7 @@ impl SourceCenter {
             // release this source (dest_src)
             pt::STANDBY_1 => {
                 if t.dest_src == self.source || t.dest_src == 0 {
-                    self.stop(host, Announce::Nothing, now);
+                    self.stop(host, Announce::IdleLater, now);
                 }
             }
             // "<source> <Beo4 key>"
