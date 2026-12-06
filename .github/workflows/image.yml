@@ -115,6 +115,12 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
+        # release-please may have made the release already (and dispatched this run for its tag):
+        # then the image is added to it; otherwise the release is made here.
         run: |
-          gh release create "$GITHUB_REF_NAME" out/*.img.xz out/*.img.xz.sha256 \
-            --title "neomaster $GITHUB_REF_NAME for the BeoMaster 5" --notes-file tools/image/RELEASE.md
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" out/*.img.xz out/*.img.xz.sha256 --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" out/*.img.xz out/*.img.xz.sha256 \
+              --title "neomaster $GITHUB_REF_NAME for the BeoMaster 5" --notes-file tools/image/RELEASE.md
+          fi
