@@ -84,6 +84,8 @@ pub struct AudioMaster {
     vm_source: u8,
     started: bool,
     next_clock: Time,
+    /// We broadcast the clock until we hear one with a higher ClockPriority (BeoIpcML 0x4225af4)
+    clock_master: bool,
 }
 
 impl AudioMaster {
@@ -118,6 +120,7 @@ impl AudioMaster {
             vm_source: 0,
             started: false,
             next_clock: Time::ZERO,
+            clock_master: true,
         }
     }
 
@@ -268,7 +271,7 @@ impl AudioMaster {
 
     /// Call periodically (every 100-500 ms): timeouts and the periodic clock broadcast.
     pub fn tick(&mut self, host: &mut dyn Host, now: Time) {
-        if self.started && now >= self.next_clock {
+        if self.started && self.clock_master && now >= self.next_clock {
             Self::send_clock(host);
             self.next_clock = now + Self::CLOCK_INTERVAL;
         }
@@ -297,7 +300,7 @@ impl AudioMaster {
     /// When [`AudioMaster::tick`] next has something to do: the clock broadcast, a lock or an
     /// arbitration timeout.
     pub fn next_deadline(&self) -> Option<Time> {
-        let clock = self.started.then_some(self.next_clock);
+        let clock = (self.started && self.clock_master).then_some(self.next_clock);
         let lock = self.lock_pending.then_some(self.lock_deadline);
         let arbitration = (self.bus_state == BusState::Arbitrating).then_some(self.arbitration_deadline);
         [clock, lock, arbitration].into_iter().flatten().min()
@@ -373,6 +376,10 @@ impl AudioMaster {
     }
     pub fn listeners(&self) -> &BTreeSet<u8> {
         &self.listener_nodes
+    }
+    /// Whether we still broadcast the clock (false once a node with a higher ClockPriority did).
+    pub fn is_clock_master(&self) -> bool {
+        self.clock_master
     }
 
     // ------------------------------------------------------------ lock
@@ -612,6 +619,56 @@ impl AudioMaster {
         }
     }
 
+    /// A room stopped listening (BeoIpcML job 6): forget it, and stop distributing once nobody
+    /// listens and nothing plays here.
+    fn listener_leaves(&mut self, host: &mut dyn Host, room: u8) {
+        self.listener_nodes.remove(&room);
+        self.pending_requesters.remove(&room);
+        if self.bus_state == BusState::Distributing && self.listener_nodes.is_empty() && self.local_source == 0 {
+            self.stop_distribution(host, false);
+        }
+    }
+
+    /// The video master's LINK_CONNECT_STATUS about the source we asked it for (TV), as BeoIpcML's
+    /// listener side handles it (TMLgenericDevice, 0x4229458).
+    fn video_source_status(&mut self, host: &mut dyn Host, t: &Telegram) {
+        use ml::link_connect::signal;
+        let src = t.payload.get(1).copied().unwrap_or(0);
+        if src != self.vm_source {
+            debug!("LINK_CONNECT_STATUS for {src:#04x}, not our {:#04x}; ignored", self.vm_source);
+            return;
+        }
+        match t.subtype {
+            signal::CONNECTED => {
+                self.bus_state = BusState::ListeningToVm;
+                host.set_ml_listening(true);
+            }
+            signal::DISCONNECTED => {
+                // The master moves on from our source: answer with the soft standby, close the link.
+                let new_src = t.payload.get(12).copied().unwrap_or(0);
+                let own = matches!(new_src, ml::source::N_MUSIC | ml::source::N_RADIO | ml::source::PC);
+                host.send_telegram(Self::make(
+                    node::VIDEO_MASTER,
+                    tt::COMMAND,
+                    pt::STANDBY_0,
+                    ml::standby::SUBTYPE_0,
+                    ml::standby::soft_standby_answer(&t.payload, own),
+                ));
+                info!("Video master left {src:#04x} (now {new_src:#04x}); closing the link");
+                self.stop_listening_to_vm(host, false);
+            }
+            signal::REFUSED => {
+                let reason = match t.payload.get(4..6) {
+                    Some(&[hi, lo]) => u16::from_be_bytes([hi, lo]),
+                    _ => 0,
+                };
+                warn!("Video master refused {src:#04x} (reason {reason:#06x})");
+                self.stop_listening_to_vm(host, false);
+            }
+            other => debug!("LINK_CONNECT_STATUS subtype {other} from the video master; ignored"),
+        }
+    }
+
     // ------------------------------------------------------------ incoming
 
     /// Feed every Masterlink telegram received from the PC2.
@@ -691,7 +748,43 @@ impl AudioMaster {
                         ));
                     }
                 }
+                pt::RECORD_COMMAND if t.subtype == ml::record::SUBTYPE_REQUEST && t.payload.len() >= 2 => {
+                    // BeoIpcML: "RECORD_COMMAND_1 received. Replying RECORDING_IMPOSSIBLE"
+                    host.send_telegram(Self::make(
+                        from,
+                        tt::STATUS,
+                        pt::RECORD_STATUS,
+                        ml::record::SUBTYPE_IMPOSSIBLE,
+                        ml::record::impossible(&t.payload),
+                    ));
+                }
+                pt::PROGRAMMING_STATUS if t.subtype == ml::clock::SUBTYPE_REQUEST => {
+                    let lt = host.local_time();
+                    host.send_telegram(Self::make(
+                        from,
+                        tt::STATUS,
+                        pt::PROGRAMMING_STATUS,
+                        ml::clock::SUBTYPE,
+                        ml::clock::payload(lt),
+                    ));
+                }
                 other => debug!("Unhandled Masterlink request, payload type {other:#04x}"),
+            }
+            return;
+        }
+
+        if t.telegram_type == tt::STATUS
+            && t.payload_type == pt::PROGRAMMING_STATUS
+            && t.subtype == ml::clock::SUBTYPE
+            && from != node::AUDIO_MASTER
+        {
+            // Another node's clock: BeoIpcML stops its own broadcast when that one's ClockPriority
+            // is higher than its own (0x4225af4, 0x4225778).
+            if let Some(&prio) = t.payload.get(ml::clock::PRIORITY_INDEX) {
+                if self.clock_master && prio > ml::clock::DEFAULT_PRIORITY {
+                    info!("Node {from:#04x} broadcasts the clock with priority {prio}; we stop ours");
+                    self.clock_master = false;
+                }
             }
             return;
         }
@@ -763,9 +856,7 @@ impl AudioMaster {
                 self.arbitration = Arbitration::Claim;
                 self.arbitration_deadline = now + Self::VM_REPLY_TIMEOUT;
             } else if t.payload_type == pt::LINK_CONNECT_0 && self.vm_source != 0 {
-                // VM confirms the source we asked for: play it from the bus
-                self.bus_state = BusState::ListeningToVm;
-                host.set_ml_listening(true);
+                self.video_source_status(host, t);
             }
             return;
         }
@@ -784,31 +875,52 @@ impl AudioMaster {
                         self.local_source = 0;
                         host.link_standby();
                     } else if to_us {
-                        // One room leaves (subtype_1_node, "<audio link> <video link>")
-                        self.listener_nodes.remove(&from);
-                        self.pending_requesters.remove(&from);
-                        if self.bus_state == BusState::Distributing && self.listener_nodes.is_empty() && self.local_source == 0 {
-                            self.stop_distribution(host, false);
+                        // One room leaves (subtype_1_node, "<audio link> <video link>"). A subtype 3
+                        // with reason 02 is the soft standby answer to our DISCONNECTED notice, and
+                        // the room stays (BeoIpcML 0x4231a13).
+                        let soft_answer =
+                            t.subtype == ml::standby::SUBTYPE_0 && t.payload.get(2) != Some(&ml::standby::reason::STANDBY);
+                        if !soft_answer {
+                            self.listener_leaves(host, from);
                         }
                     }
                 }
                 pt::STANDBY_0 if from_vm && to_us => {
                     // The video master takes the audio bus; confirm with COMMAND 0x1C (bus released)
                     if matches!(self.bus_state, BusState::Distributing | BusState::Arbitrating) {
+                        // As BeoIpcML clears its link log for the other master (0x4224bcc): 0x1C
+                        // subtype 1 with the rooms that listened, so the video master can take them
+                        // over. (A BeoSound 3000 sent subtype 2 with no list.)
+                        let rooms: Vec<u8> = self.listener_nodes.iter().copied().filter(|&n| n != node::VIDEO_MASTER).collect();
                         self.stop_distribution(host, false);
                         host.send_telegram(Self::make(
                             node::VIDEO_MASTER,
                             tt::COMMAND,
                             pt::BUS_RELEASED,
-                            ml::bus_released::SUBTYPE_BS3000,
-                            vec![ml::bus_released::BYTE0],
+                            ml::bus_released::SUBTYPE_WITH_NODES,
+                            ml::bus_released::with_nodes(rooms),
                         ));
                     }
                 }
                 pt::BUS_RELEASED if from_vm && to_us => {
-                    // The VM confirms it let go of the bus
+                    // The VM confirms it let go of the bus and hands over the rooms that listened
+                    // to it; they become listeners of our source (BeoIpcML source select, state 6,
+                    // event 12). BeoIpcML ignores any other form and waits for its timeout.
                     if self.bus_state == BusState::Arbitrating && self.arbitration == Arbitration::Claim {
-                        self.start_distribution(host);
+                        if let Some(rooms) = ml::bus_released::handed_over(t.subtype, &t.payload) {
+                            self.pending_requesters.extend(rooms);
+                            self.start_distribution(host);
+                        }
+                    }
+                }
+                pt::STANDBY_0
+                    if to_us && !from_vm && t.subtype == ml::standby::SUBTYPE_0 && t.payload.first() == Some(&ml::link::ON) =>
+                {
+                    // A listener's STANDBY with the audio link flag (BeoIpcML 0x4231a13). Reason 01:
+                    // the room has gone (job 6, as its STANDBY_1 subtype 2). Reason 02 is the soft
+                    // standby answer to our DISCONNECTED notice; the room stays.
+                    if t.payload.get(2) == Some(&ml::standby::reason::STANDBY) {
+                        self.listener_leaves(host, from);
                     }
                 }
                 pt::SOURCE_CONTROL if to_us && t.payload.len() >= 2 => {
