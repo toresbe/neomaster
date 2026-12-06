@@ -138,6 +138,8 @@ impl TrackInfo {
     pub const UNKNOWN_GENRE: &'static str = "Unknown Genre";
     pub const UNKNOWN_ALBUM: &'static str = "Unknown Album";
     pub const UNKNOWN_ARTIST: &'static str = "Unknown Artist";
+    /// Stock: the title in the "nothing known yet" set (source start, leaving N.MUSIC; captured
+    /// 27 Nov and 2 Dec 2026). Not a title for a playing track that has none: send that empty.
     pub const UNKNOWN_TITLE: &'static str = "undefined";
     pub const FIELD5_DEFAULT: &'static str = "NONE";
     pub const FIELD6_DEFAULT: &'static str = "Unknown";
@@ -209,13 +211,17 @@ fn ansi(s: &str, max: usize) -> Vec<u8> {
 }
 
 /// One character in B&O's character table. Not Latin-1: the stock N.MUSIC sent "Arvo Pärt" with
-/// ä as 0x91 (2 Dec 2026 PC2 capture). BeoIpcML copies the players' text unchanged, and no
+/// ä as 0x91 (2 Dec 2026 PC2 capture; Tore: the panel showed it right) and "Être" with Ê as
+/// 0xd2 (2018). No standard code page has both (850/857/858 have Ê = d2 but ä = 84). BeoIpcML copies the players' text unchanged, and no
 /// table was found in the 7.04 install, so only the characters seen on the wire are mapped;
 /// TODO: the rest of the table needs a live run with known titles (é ö å æ ø ü ß, curly
 /// quotes). Until then other Latin-1 characters pass through and the rest become '?'.
 pub fn bo_char(c: char) -> u8 {
     match c {
         'ä' => 0x91,
+        // the one other stock sample: "Être" as d2 74 72 65 (2018 BM5 capture, from Tore's 6 Dec MLGW notes). d2 is Ê in
+        // code page 850, but 850 has ä at 84, so the table is not plain 850 either.
+        'Ê' => 0xd2,
         c if (c as u32) < 0x100 => c as u8,
         _ => b'?',
     }
@@ -308,6 +314,7 @@ mod tests {
             b"Sigur R\xf3s"
         );
         assert_eq!(&metadata::payload(metadata::Field::Artist, 0x7a, &metadata::Header::default(), "坂本")[14..], b"??");
+        assert_eq!(&metadata::payload(metadata::Field::Title, 0x7a, &metadata::Header::default(), "Être")[14..], b"\xd2tre");
         // 2 Dec 2026 capture: "Arvo P\x91rt"
         assert_eq!(
             &metadata::payload(metadata::Field::Artist, 0x7a, &metadata::Header::default(), "Arvo Pärt")[14..],

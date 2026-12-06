@@ -684,6 +684,11 @@ impl Link {
         out
     }
 
+    /// The track info N.MUSIC (or AirPlay) last sent or would send.
+    pub fn track(&self) -> &TrackInfo {
+        &self.track
+    }
+
     fn track_for(&self, local: LocalSource) -> TrackInfo {
         if local == LocalSource::NRadio {
             self.radio_track.clone()

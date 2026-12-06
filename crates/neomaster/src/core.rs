@@ -288,6 +288,14 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
     /// N.MUSIC became the playing source.
     fn music_started(&mut self) {
         self.music_playing = true;
+        // The rooms got the "nothing known" set with the connect; if Music Assistant already
+        // reports a track (its queue kept it), send that now rather than at the next change.
+        // Not when N.RADIO had the queue: its station is no N.MUSIC track.
+        if let Some(info) = self.ui.now_playing().filter(|_| !self.radio_took_queue).map(music_track_info) {
+            let now = self.now();
+            let out = self.link.track_info(info, now);
+            self.link_out(out, now);
+        }
         let pending = self.music_pending.take();
         if std::mem::take(&mut self.music_external) && pending.is_none() {
             return;
@@ -397,18 +405,7 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
         match ev {
             MusicEvent::Library(lib) => self.ui.set_library(*lib),
             MusicEvent::NowPlaying(np) => {
-                let info = np.as_ref().map(|n| {
-                    let mut t = masterlink::TrackInfo::unknown();
-                    let set = |field: &mut String, v: &str| {
-                        if !v.is_empty() {
-                            *field = v.to_string();
-                        }
-                    };
-                    set(&mut t.title, &n.title);
-                    set(&mut t.artist, &n.artist);
-                    set(&mut t.album, &n.album);
-                    t
-                });
+                let info = np.as_ref().map(music_track_info);
                 let changed = self.ui.now_playing().map(|n| (&n.title, &n.artist, &n.album))
                     != np.as_ref().map(|n| (&n.title, &n.artist, &n.album));
                 if self.music_playing {
@@ -424,8 +421,10 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
                 // link rooms' displays follow the track while we distribute N.MUSIC, and its
                 // state (METADATA byte 3: 01 playing, 02 paused; stock, 2 Dec)
                 if self.music_playing {
-                    let out = match (changed, info) {
-                        (true, Some(info)) => {
+                    // also when the panel already showed this track: the link may still carry
+                    // the "nothing known" set from when N.MUSIC started
+                    let out = match info {
+                        Some(info) if changed || *self.link.track() != info => {
                             self.link.note_paused(paused);
                             self.link.track_info(info, now)
                         }
@@ -1291,15 +1290,31 @@ impl<P: PanelOut, A: AuxOut, Q: Pc2Out> Core<P, A, Q> {
     }
 }
 
-/// What link rooms show for an AirPlay track. Fields the sender left out get B&O's "unknown"
-/// texts, as its own players send for untagged tracks.
+/// What link rooms show for Music Assistant's track: B&O's "Unknown ..." texts for missing
+/// album and artist, an empty title when it has none ("undefined" only means "no track yet").
+fn music_track_info(n: &ui::NowPlaying) -> TrackInfo {
+    let mut t = TrackInfo { title: String::new(), ..TrackInfo::unknown() };
+    let set = |field: &mut String, v: &str| {
+        if !v.is_empty() {
+            *field = v.to_string();
+        }
+    };
+    set(&mut t.title, &n.title);
+    set(&mut t.artist, &n.artist);
+    set(&mut t.album, &n.album);
+    t
+}
+
+/// What link rooms show for an AirPlay track. Fields the sender left out get B&O's "Unknown ..."
+/// texts, as its own players send for untagged tracks; a missing title stays empty, since the
+/// stock "undefined" only stands for "no track yet" ([`TrackInfo::unknown`]).
 fn track_info(t: &airplay::Track) -> TrackInfo {
     let or = |s: &str, d: &str| if s.is_empty() { d.to_string() } else { s.to_string() };
     TrackInfo {
         genre: or(&t.genre, TrackInfo::UNKNOWN_GENRE),
         album: or(&t.album, TrackInfo::UNKNOWN_ALBUM),
         artist: or(&t.artist, TrackInfo::UNKNOWN_ARTIST),
-        title: or(&t.title, TrackInfo::UNKNOWN_TITLE),
+        title: t.title.clone(),
         ..TrackInfo::unknown()
     }
 }
@@ -1781,6 +1796,52 @@ mod tests {
             cmds.push(c);
         }
         cmds
+    }
+
+    /// Live, 6 Dec 2026: a room started our N.MUSIC with Music Assistant's queue already on
+    /// "Blue Jay Way" (the panel showed it before). The rooms only ever got the "nothing known"
+    /// set, because the now-playing never changed. The track now follows the connect.
+    #[tokio::test]
+    async fn n_music_sends_the_queued_track_when_a_room_starts_it() {
+        let connect = masterlink::Telegram::decode(&[
+            0xc2, 0xc1, 0x01, 0x0b, 0x7a, 0x00, 0x00, 0x6c, 0x0a, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x01, 0xff, 0x02,
+            0x00,
+        ])
+        .unwrap()
+        .encode();
+        let np = |playing| ui::NowPlaying {
+            title: "Blue Jay Way".into(),
+            artist: "The Beatles".into(),
+            album: "Magical Mystery Tour".into(),
+            playing,
+            ..Default::default()
+        };
+        let (scene_tx, _scene_rx) = render::mailbox::channel();
+        let (pc2_tx, mut pc2_rx) = mpsc::unbounded_channel::<Pc2Cmd>();
+        let (music_tx, _music_rx) = mpsc::unbounded_channel::<MusicCmd>();
+        let link = Link::new(link::Config::new(LinkRole::SourceCenter));
+        let core = Core::new(Ui::new(ui::fake::Library::generate()), NoPanel, NoAux, link, pc2_tx, scene_tx)
+            .with_tap(Tap::new())
+            .with_music(music_tx);
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(core.run(ev_rx));
+        for e in [
+            Event::Pc2Connected,
+            Event::Music(MusicEvent::NowPlaying(Some(np(false)))),
+            Event::Debug(Inject::TelegramIn(connect)),
+            Event::Music(MusicEvent::NowPlaying(Some(np(true)))),
+        ] {
+            ev_tx.send(e).unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        ev_tx.send(Event::Quit).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), task).await.unwrap().unwrap();
+        let telegrams: Vec<Vec<u8>> = std::iter::from_fn(|| pc2_rx.try_recv().ok())
+            .filter_map(|c| if let Pc2Cmd::Telegram(t) = c { Some(t) } else { None })
+            .collect();
+        let has = |w: &[u8]| telegrams.iter().any(|t| t.windows(w.len()).any(|x| x == w));
+        assert!(has(b"Blue Jay Way"), "the track reaches the rooms");
+        assert!(has(b"Magical Mystery Tour"));
     }
 
     /// GO on the first album in ALBUMS (pointer at 70).
