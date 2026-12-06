@@ -22,6 +22,8 @@ pub struct FakeHost {
     pub listening: bool,
     pub standby_seen: bool,
     pub started: Vec<u8>,
+    /// Sources [`Host::start_source`] refuses
+    pub refuse: Vec<u8>,
     pub keys: Vec<u8>,
     pub channels: Vec<(u8, u8)>,
     pub stops: u32,
@@ -40,6 +42,9 @@ impl Host for FakeHost {
         self.listening = on;
     }
     fn start_source(&mut self, src: u8) -> bool {
+        if self.refuse.contains(&src) {
+            return false;
+        }
         self.started.push(src);
         true
     }

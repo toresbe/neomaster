@@ -407,3 +407,61 @@ fn goto_source_passes_the_channel_number() {
     use masterlink::protocol::link_connect::{connect_request, requested_channel};
     assert_eq!(requested_channel(&connect_request(0xa1)), None);
 }
+
+/// A room asks for a source we can't start. A BeoSound 3000 audio master answered node 04's
+/// CONNECT for 8e (CD2/Join) like this (HA MLGW log, 6 Dec 2026):
+///   c1 04 01 0b 00 00 00 45 07 01 02 8e 00 02 01 00 00   room -> audio master
+///   04 c1 01 14 00 00 00 44 06 09 02 8e 00 02 00 20      audio master -> room
+#[test]
+fn refuses_a_source_it_cannot_start() {
+    let request: &[u8] = &[0xc1, 0x04, 0x01, 0x0b, 0x00, 0x00, 0x00, 0x45, 0x07, 0x01, 0x02, 0x8e, 0x00, 0x02, 0x01, 0x00, 0x00];
+    let refusal: &[u8] = &[0x04, 0xc1, 0x01, 0x14, 0x00, 0x00, 0x00, 0x44, 0x06, 0x09, 0x02, 0x8e, 0x00, 0x02, 0x00, 0x20];
+    let (mut am, mut host) = am_2018();
+    host.mlgw = true;
+    host.refuse = vec![0x8e];
+    am.handle(&mut host, &incoming(request), at(0.0));
+    assert_eq!(host.sent, vec![refusal.to_vec()]);
+    assert_eq!(am.state(), BusState::Idle);
+    assert!(!host.distributing);
+
+    // while distributing another source: refuse, and the bus stays as it was
+    let (mut am, mut host) = am_2018();
+    am.handle(
+        &mut host,
+        &incoming(&[0xc1, 0x04, 0x01, 0x0b, 0x00, 0x00, 0x00, 0x45, 0x07, 0x01, 0x02, 0x7a, 0x00, 0x02, 0x01, 0x00, 0x00]),
+        at(0.0),
+    );
+    for t in 1..20 {
+        am.tick(&mut host, at(t as f64 * 0.5));
+    }
+    assert_eq!(am.state(), BusState::Distributing, "no video master answered: we take the bus");
+    host.mlgw = true;
+    host.refuse = vec![0x8e];
+    host.sent.clear();
+    am.handle(&mut host, &incoming(request), at(11.0));
+    assert_eq!(host.sent, vec![refusal.to_vec()]);
+    assert_eq!(am.state(), BusState::Distributing);
+    assert_eq!(am.current_source(), 0x7a);
+}
+
+/// The video master answers AUDIO_BUS busy with its record lock set (`02 01 01 <src>`): like
+/// BeoIpcML, refuse the room with reason 0x0060 instead of asking for a change.
+#[test]
+fn refuses_when_the_video_masters_audio_link_is_locked() {
+    let (mut am, mut host) = am_2018();
+    let req = incoming(&[0xc1, 0x04, 0x01, 0x0b, 0x00, 0x00, 0x00, 0x45, 0x07, 0x01, 0x02, 0x7a, 0x00, 0x02, 0x01, 0x00, 0x00]);
+    am.handle(&mut host, &req, at(0.0));
+    let li = incoming(&[0xc1, 0xc0, 0x01, 0x14, 0x00, 0x00, 0x00, 0x04, 0x03, 0x04, 0x02, 0x01, 0x01]);
+    am.handle(&mut host, &li, at(0.03));
+    host.sent.clear();
+    host.mlgw = true;
+    let locked = incoming(&[0xc1, 0xc0, 0x01, 0x14, 0x00, 0x00, 0x00, 0x08, 0x05, 0x06, 0x02, 0x01, 0x01, 0x0b, 0x01]);
+    am.handle(&mut host, &locked, at(0.08));
+    assert_eq!(
+        host.sent,
+        vec![vec![0x04, 0xc1, 0x01, 0x14, 0x00, 0x00, 0x00, 0x44, 0x06, 0x09, 0x02, 0x7a, 0x00, 0x02, 0x00, 0x60]]
+    );
+    assert_eq!(am.state(), BusState::Idle);
+    assert!(!host.distributing);
+    assert_eq!(host.stops, 1);
+}

@@ -479,31 +479,32 @@ impl AudioMaster {
 
     // ------------------------------------------------------------ flow
 
-    fn connect_request(&mut self, host: &mut dyn Host, room: u8, src: u8, now: Time) {
+    /// A room's CONNECT for `src`. Returns false if we refused it.
+    fn connect_request(&mut self, host: &mut dyn Host, room: u8, src: u8, now: Time) -> bool {
         if self.bus_state == BusState::Distributing && src == self.source {
             // Already on the bus: just connect the room.
             self.listener_nodes.insert(room);
             Self::send_connect_replies(host, room, src);
-            return;
+            return true;
         }
         if self.bus_state == BusState::Distributing {
             // A room picks another of our sources: move everybody over.
             if !host.start_source(src) {
-                warn!("Host refused source {src:#04x}");
-                return;
+                Self::send_refusal(host, room, src);
+                return false;
             }
             self.listener_nodes.insert(room);
             self.change_source(host, src);
-            return;
+            return true;
         }
         if self.bus_state == BusState::Arbitrating {
             self.pending_requesters.insert(room);
             self.source = src;
-            return;
+            return true;
         }
         if !host.start_source(src) {
-            warn!("Host refused source {src:#04x}");
-            return;
+            Self::send_refusal(host, room, src);
+            return false;
         }
         if self.bus_state == BusState::ListeningToVm {
             // We were playing the VM's source: take the bus back first (STANDBY_0 on the audio link).
@@ -514,6 +515,21 @@ impl AudioMaster {
         }
         self.pending_requesters.insert(room);
         self.begin_arbitration(host, src, now);
+        true
+    }
+
+    /// We can't start `src` for `room`: LINK_CONNECT status 9 with reason 0x0020, as B&O's
+    /// BeoIpcML and a BeoSound 3000 answer a CONNECT for a source they don't have (see
+    /// [`ml::link_connect::refusal`]). The room stays off; whatever we distribute carries on.
+    fn send_refusal(host: &mut dyn Host, room: u8, src: u8) {
+        warn!("Host refused source {src:#04x}; telling node {room:#04x}");
+        host.send_telegram(Self::make(
+            room,
+            tt::STATUS,
+            pt::LINK_CONNECT_0,
+            ml::link_connect::signal::REFUSED,
+            ml::link_connect::refused(src, ml::link_connect::refusal::NO_SUCH_SOURCE),
+        ));
     }
 
     fn begin_arbitration(&mut self, host: &mut dyn Host, src: u8, now: Time) {
@@ -643,9 +659,9 @@ impl AudioMaster {
                     // CONNECT: payload byte 1 is the source
                     if t.payload.len() >= 2 {
                         let src = t.payload[1];
-                        self.connect_request(host, from, src, now);
+                        let accepted = self.connect_request(host, from, src, now);
                         // byte 2: a channel to start at (a timer's N.RADIO preset)
-                        if let Some(channel) = lc::requested_channel(&t.payload) {
+                        if let Some(channel) = lc::requested_channel(&t.payload).filter(|_| accepted) {
                             host.source_channel(src, channel);
                         }
                     }
@@ -691,8 +707,31 @@ impl AudioMaster {
                 && self.bus_state == BusState::Arbitrating
                 && self.arbitration == Arbitration::AudioBus
             {
-                if t.payload.is_empty() {
+                let p = &t.payload;
+                if p.is_empty() {
                     self.start_distribution(host); // free: the VM is not using the bus
+                } else if p.len() >= 4
+                    && p[..2] == [ml::audio_bus::BUSY_BYTE0, ml::audio_bus::BUSY_BYTE1]
+                    && p[2] == ml::audio_bus::RECORD_LOCK_ON
+                {
+                    // Busy with its link record locked: BeoIpcML's source select (state
+                    // LinkLogQuery, event LinkLogReady with a source and RecordLock set) gives up
+                    // and refuses the room with reason 0x0060 instead of asking for a change.
+                    info!("Video master's audio link is locked; refusing {:#04x}", self.source);
+                    let src = self.source;
+                    for room in std::mem::take(&mut self.pending_requesters) {
+                        host.send_telegram(Self::make(
+                            room,
+                            tt::STATUS,
+                            pt::LINK_CONNECT_0,
+                            ml::link_connect::signal::REFUSED,
+                            ml::link_connect::refused(src, ml::link_connect::refusal::LINK_LOCKED),
+                        ));
+                    }
+                    host.stop_source();
+                    self.bus_state = BusState::Idle;
+                    self.arbitration = Arbitration::None;
+                    self.source = 0;
                 } else {
                     // busy "02 01 00 <src> [01]": the VM distributes <src>. Ask it to switch to ours
                     // (DISCONNECT_SIGNAL <src> -> ours).
