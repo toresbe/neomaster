@@ -777,3 +777,43 @@ fn temperature_is_answered_with_fan_duty() {
     assert_eq!(h.sim.commands().len(), 1);
     assert_eq!(h.sim.commands()[0][0], 0xf9);
 }
+
+/// HA MLGW log, 6 Dec 2026 17:42:45: two rooms went from our N.MUSIC to N.RADIO. The station's
+/// info goes out (empty fields until the station is known), never the music track, and the
+/// radio keeps playing.
+#[test]
+fn room_switching_music_to_radio_announces_the_station_not_the_track() {
+    let mut h = Harness::link_source();
+    h.act(|l, now| l.select_source(LocalSource::NMusic, now));
+    h.incoming(&source_connect(0x7a));
+    let track = TrackInfo {
+        title: "Blue Jay Way".into(),
+        artist: "The Beatles".into(),
+        album: "Magical Mystery Tour".into(),
+        ..TrackInfo::unknown()
+    };
+    h.act(|l, now| l.track_info(track, now));
+    h.clear();
+    h.incoming(&source_connect(0xa1));
+    assert_eq!(h.app, vec![AppEffect::Play(LocalSource::NRadio)], "no stop after the start");
+    h.act(|l, now| l.radio_info(TrackInfo::radio("News", "United Kingdom", "BBC World Service"), now));
+    // the music player may still report its last track while it winds down
+    let late = TrackInfo { title: "Blue Jay Way".into(), artist: "The Beatles".into(), ..TrackInfo::unknown() };
+    h.act(|l, now| l.track_info(late, now));
+    h.act(|l, now| l.set_paused(true, now));
+    for t in [0.5, 1.0, 1.5, 2.0, 3.0] {
+        h.at(t);
+    }
+    let sets = info_sets(&h);
+    assert!(sets.len() >= 2);
+    for set in &sets {
+        assert_eq!(&set[0][15..22], b"N.RADIO");
+        assert!(set.iter().all(|t| t[5] == 0xa1));
+        for t in set {
+            for word in [&b"Beatles"[..], b"Blue Jay", b"Magical"] {
+                assert!(!t.windows(word.len()).any(|w| w == word), "music track leaked into N.RADIO");
+            }
+        }
+    }
+    assert!(sets.last().unwrap()[4].windows(17).any(|w| w == b"BBC World Service"));
+}

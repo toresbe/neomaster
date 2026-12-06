@@ -15,6 +15,7 @@ pub trait Host {
     /// Play audio arriving over Masterlink locally (PC2 mixer: transmit_from_ml).
     fn set_ml_listening(&mut self, on: bool);
     /// A link room wants source `src`. Start it and return true, or return false if we can't.
+    /// While another of our sources plays, `src` replaces it (no [`Host::stop_source`] first).
     fn start_source(&mut self, src: u8) -> bool;
     /// Nobody (link rooms) needs our source any more.
     fn stop_source(&mut self);

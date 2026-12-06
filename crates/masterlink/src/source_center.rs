@@ -262,13 +262,16 @@ impl SourceCenter {
         if t.telegram_type == tt::REQUEST && t.payload_type == pt::SOURCE_CONNECT && to_us {
             let src = t.dest_src;
             if src != self.source && !host.start_source(src) {
+                // An audio master answers a CONNECT it can't serve with LINK_CONNECT status 9,
+                // but no capture shows a B&O source center refusing a SOURCE_CONNECT, so we stay
+                // silent.
                 warn!("Source center: host refused source {src:#04x}");
-                return; // no answer observed for this case; stay silent
+                return;
             }
             self.idle_status_pending = false;
-            if self.source != 0 && self.source != src {
-                host.stop_source();
-            }
+            // Another of our sources while we distribute one: start_source replaces it (as in
+            // the audio master's change_source). A stop_source here, after the start, made the
+            // app stop the source it had just started.
             self.source = src;
             let request = ml::source_connect::parse_request(&t.payload);
             if let Some(channel) = request.channel {
